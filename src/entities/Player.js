@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import { checkCircleBoxCollision, checkCircleCircleCollision } from '../engine/Collision.js';
+import { applyKnockback as applyKnockbackImpulse, decayKnockback } from '../engine/Knockback.js';
 import { SurvivorVariables } from '../config/SurvivorVariables.js';
 import { ColladaLoader } from 'three/addons/loaders/ColladaLoader.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 
 import sonicModelUrl from '../assets/models/Sonic/Sonic.dae';
 import sonicTextureUrl from '../assets/models/Sonic/PLAYER00.png';
@@ -44,18 +46,50 @@ function loadColladaModel(url, textureUrl) {
     });
 }
 
+// Skinned GLTF models must be cloned with SkeletonUtils: a plain clone shares
+// the cached skeleton, whose bones never update in the scene.
+const _mbTmp = new THREE.Box3();
+function computeModelBounds(root, target = new THREE.Box3()) {
+    target.makeEmpty();
+    root.updateMatrixWorld(true);
+    root.traverse((node) => {
+        if (!node.isMesh || !node.geometry) return;
+        // Skinned meshes: geometry.boundingBox is the un-posed bind pose, which
+        // can be wildly different from what is on screen. Measure the posed mesh.
+        if (node.isSkinnedMesh && typeof node.computeBoundingBox === 'function') {
+            if (node.skeleton) node.skeleton.update();
+            node.computeBoundingBox();
+            if (node.boundingBox && !node.boundingBox.isEmpty()) {
+                _mbTmp.copy(node.boundingBox).applyMatrix4(node.matrixWorld);
+                target.union(_mbTmp);
+                return;
+            }
+        }
+        if (!node.geometry.boundingBox) node.geometry.computeBoundingBox();
+        if (!node.geometry.boundingBox) return;
+        _mbTmp.copy(node.geometry.boundingBox).applyMatrix4(node.matrixWorld);
+        target.union(_mbTmp);
+    });
+    return target;
+}
+
 function loadGltfModel(url) {
-    if (modelCache.has(url)) {
-        return Promise.resolve(modelCache.get(url).clone(true));
-    }
+    const prep = (scene) => {
+        const copy = cloneSkinned(scene);
+        copy.traverse((node) => {
+            if (node.isMesh) {
+                node.castShadow = true;
+                if (node.isSkinnedMesh) node.frustumCulled = false;
+            }
+        });
+        return copy;
+    };
+    if (modelCache.has(url)) return Promise.resolve(prep(modelCache.get(url)));
     const loader = new GLTFLoader();
     return new Promise((resolve, reject) => {
         loader.load(url, (gltf) => {
-            gltf.scene.traverse((node) => {
-                if (node.isMesh) node.castShadow = true;
-            });
             modelCache.set(url, gltf.scene);
-            resolve(gltf.scene.clone(true));
+            resolve(prep(gltf.scene));
         }, undefined, reject);
     });
 }
@@ -97,6 +131,12 @@ export class Player {
         this.velocity = new THREE.Vector3(0, 0, 0);
         this.acceleration = 0.2;
         this.damping = 0.85;
+        // Knockback is a velocity now, so walls and map geometry stop it.
+        this.knockbackVel = new THREE.Vector3(0, 0, 0);
+        this.knockbackStagger = 0;
+        this.hazardSlowFrames = 0;
+        this.hazardSlowMult = 1;
+        this.noiseCd = 0;
 
         this.maxHealth = this.config.maxHealth;
         this.health = this.maxHealth;
@@ -118,6 +158,7 @@ export class Player {
         this.punchState = 'idle';
         this.punchTimer = 0;
         this.blockMesh = null;
+        this.hitSpeedMult = 1.3;
 
         this.flyCharges = this.config.abilities?.fly?.maxCharges || 0;
         this.flyCooldown = 0;
@@ -148,8 +189,15 @@ export class Player {
         // ends still fire the moment the ability is ready.
         this.ab1Buf = 0;
         this.ab2Buf = 0;
+        this.solFlameState = 'idle';
+        this.solFlameDir = { x: 0, z: 1 };
+        this.solFlameDist = 0;
+        this.solFlameHit = null;
+        this.solFlameMesh = null;
         this.sonicWindup = 0;
-        this.sonicShieldTimer = 0;
+        this.sonicBoomTimer = 0;
+        this.sonicBoomFx = 0;
+        this.boomMesh = null;
         this.creamDashTimer = 0;
         this.dashDamageReduction = 0;
         this.dashDir = { x: 0, z: 1 };
@@ -159,9 +207,6 @@ export class Player {
         this.cheeseBob = 0;
         this.cheeseMesh = null;
         this.cheeseHealRing = null;
-        this.solFlameTimer = 0;
-        this.solFlameHit = null;
-        this.flameAura = null;
         this.fireBoostFrames = 0;
         this.fireBoostMult = 1;
 
@@ -194,42 +239,65 @@ export class Player {
             this.mesh.add(this.blockMesh);
         }
 
-        if (charName === 'Blaze') {
-            this.flameAura = new THREE.Mesh(
-                new THREE.SphereGeometry(this.config.size + 4, 16, 12),
+        if (charName === 'Sonic') {
+            // Sonic Boom shockwave ring: hidden until the ability fires.
+            this.boomMesh = new THREE.Mesh(
+                new THREE.RingGeometry(0.92, 1, 40),
                 new THREE.MeshBasicMaterial({
-                    color: 0xff6600,
+                    color: 0x4da3ff,
                     transparent: true,
-                    opacity: 0.25,
-                    depthWrite: false,
-                    blending: THREE.AdditiveBlending
+                    opacity: 0.7,
+                    side: THREE.DoubleSide,
+                    depthWrite: false
                 })
             );
-            this.flameAura.visible = false;
-            scene.add(this.flameAura);
+            this.boomMesh.rotation.x = -Math.PI / 2;
+            this.boomMesh.visible = false;
+            scene.add(this.boomMesh);
+        }
+
+        if (charName === 'Blaze') {
+            // Sol Flame front: a single flame orb that streams outward.
+            this.solFlameMesh = new THREE.Mesh(
+                new THREE.SphereGeometry(1, 12, 10),
+                new THREE.MeshBasicMaterial({
+                    color: this.config.abilities.SolFlame.color,
+                    transparent: true,
+                    opacity: 0.8,
+                    depthWrite: false
+                })
+            );
+            this.solFlameMesh.visible = false;
+            scene.add(this.solFlameMesh);
         }
     }
 
     setupModel(model) {
+        // Outer group = what swapMesh moves to the entity position. The scale
+        // and centering offset live on an inner group, so swapMesh can never
+        // wipe them (it used to, which broke the centering).
+        const root = new THREE.Group();
         const yawGroup = new THREE.Group();
         const modelGroup = new THREE.Group();
         modelGroup.rotation.y = Math.PI / 2;
         modelGroup.add(model);
         yawGroup.add(modelGroup);
+        root.add(yawGroup);
 
-        const box = new THREE.Box3().setFromObject(yawGroup);
-        if (box.isEmpty()) return yawGroup;
+        const box = computeModelBounds(yawGroup);
+        if (box.isEmpty()) return root;
 
         const size = box.getSize(new THREE.Vector3());
         const targetHeight = 8;
         const scale = size.y > 0 ? targetHeight / size.y : 1;
         yawGroup.scale.setScalar(scale);
 
-        const finalBox = new THREE.Box3().setFromObject(yawGroup);
-        const center = finalBox.getCenter(new THREE.Vector3());
-        yawGroup.position.sub(center);
+        // Centre left/right and front/back, and stand the feet on the floor.
+        // The entity origin sits 6 units above the floor (mesh.position.y = 6).
+        const center = box.getCenter(new THREE.Vector3());
+        yawGroup.position.set(-center.x * scale, -6 - box.min.y * scale, -center.z * scale);
 
-        return yawGroup;
+        return root;
     }
 
     swapMesh(finalMesh) {
@@ -249,31 +317,31 @@ export class Player {
 
     takeDamage(amount, attacker) {
         if (this.gameManager && this.gameManager.dev && this.gameManager.dev.godMode) return;
+        if (this.gameManager && this.gameManager.matchPhase === 'PREP') return;
         if (this.health <= 0 || this.escaped) return;
         if (amount <= 0) return;
 
-        // Sonic's Insta-Shield: negates any real hit (not passive bleed ticks)
-        // while the window is up, then consumes itself.
-        if (this.characterName === 'Sonic' && this.sonicShieldTimer > 0 && attacker) {
-            this.sonicShieldTimer = 0;
-            this.hitSpeedBoost = this.config.abilities.shield.boostDuration;
-            if (this.gameManager) this.gameManager.audio.playSfx('Sonic', this.config.abilities.shield.sfx);
-            return;
+        // A hit resets the ring charge of the survivor caught inside it.
+        if (attacker && attacker.isKiller && this.gameManager && this.gameManager.onSurvivorHit) {
+            this.gameManager.onSurvivorHit(this);
         }
 
-        // Knuckles' parry only answers direct killer hits: bleed / environment
-        // damage passes straight through and cannot trigger a free killer stun.
+        // Blaze's Sol Flame channel is cancelled when she takes a direct hit.
+        if (this.characterName === 'Blaze' && this.solFlameState === 'active' && attacker) {
+            this.endSolFlame();
+        }
+
+        // Knuckles' parry only answers direct killer hits inside melee range.
+        // Bleed / environment damage passes straight through, and a hit from
+        // outside the guard's reach lands normally instead of being absorbed.
         if (this.isBlocking && attacker && attacker.isKiller) {
             const dx = attacker.mesh.position.x - this.mesh.position.x;
             const dz = attacker.mesh.position.z - this.mesh.position.z;
             const range = (this.config.abilities.parry.parryRange || 40) + attacker.size;
             if (dx * dx + dz * dz <= range * range) {
                 this.triggerBlockSuccess(attacker);
-            } else {
-                // Blocked a hit from too far to counter: survive it, no stun.
-                this.triggerBlockedHit();
+                return;
             }
-            return;
         }
 
         if (this.dashDamageReduction > 0) amount = Math.ceil(amount * (1 - this.dashDamageReduction));
@@ -287,7 +355,8 @@ export class Player {
             this.carryTarget = null;
             if (this.cheeseMesh) this.cheeseMesh.visible = false;
             if (this.cheeseHealRing) this.cheeseHealRing.visible = false;
-            if (this.flameAura) this.flameAura.visible = false;
+            if (this.boomMesh) this.boomMesh.visible = false;
+            if (this.solFlameState === 'active') this.endSolFlame();
             if (this.healState !== 'idle') this.endHeal();
         }
     }
@@ -330,7 +399,8 @@ export class Player {
     destroy() {
         if (this.cheeseMesh) this.scene.remove(this.cheeseMesh);
         if (this.cheeseHealRing) this.scene.remove(this.cheeseHealRing);
-        if (this.flameAura) this.scene.remove(this.flameAura);
+        if (this.boomMesh) this.scene.remove(this.boomMesh);
+        if (this.solFlameMesh) this.scene.remove(this.solFlameMesh);
         if (this.gameManager) this.gameManager.ui.hideQte();
     }
 
@@ -339,18 +409,10 @@ export class Player {
         this.blockTimer = 0;
         if (this.blockMesh) this.blockMesh.visible = false;
         this.ability1Cooldown = this.config.abilities.parry.cooldown;
-        this.dashActive = this.config.abilities.parry.speedBoostDuration;
+        this.hitSpeedBoost = this.config.abilities.parry.speedBoostDuration;
+        this.hitSpeedMult = this.config.abilities.parry.speedBoostMult || 1.35;
         killer.stun(this.config.abilities.parry.stunDuration);
-        this.health = Math.min(this.health + 10, Math.ceil(this.maxHealth * 1.5));
-    }
-
-    // Blocked a killer hit from outside counter range: the hit is absorbed but
-    // the parry is still spent.
-    triggerBlockedHit() {
-        this.isBlocking = false;
-        this.blockTimer = 0;
-        if (this.blockMesh) this.blockMesh.visible = false;
-        this.ability1Cooldown = this.config.abilities.parry.cooldown;
+        this.health = Math.min(this.health + 10, this.maxHealth);
     }
 
     performBlink(distance, obstacles) {
@@ -399,6 +461,52 @@ export class Player {
         }
     }
 
+    applyKnockback(dx, dz, force) {
+        const resist = this.config.move?.knockbackResist || 0;
+        applyKnockbackImpulse(this, dx, dz, force, resist);
+    }
+
+    startSolFlame(sf, gameManager, dx, dz) {
+        this.solFlameState = 'active';
+        this.solFlameDist = 0;
+        this.solFlameHit = new Set();
+        let ddx, ddz;
+        if (dx !== 0 || dz !== 0) {
+            const l = Math.hypot(dx, dz);
+            ddx = dx / l; ddz = dz / l;
+        } else {
+            ddx = this.velocity.x; ddz = this.velocity.z;
+            const l = Math.hypot(ddx, ddz);
+            if (l > 0.01) { ddx /= l; ddz /= l; }
+            else { ddx = Math.sin(this.mesh.rotation.y); ddz = Math.cos(this.mesh.rotation.y); }
+        }
+        this.solFlameDir = { x: ddx, z: ddz };
+        this.ability2Cooldown = sf.cooldown;
+        this.velocity.set(0, 0, 0);
+        if (gameManager) {
+            gameManager.audio.playSfx('Blaze', sf.sfx);
+            gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 45);
+        }
+    }
+
+    endSolFlame() {
+        this.solFlameState = 'idle';
+        this.solFlameDist = 0;
+        this.solFlameHit = null;
+        if (this.solFlameMesh) this.solFlameMesh.visible = false;
+    }
+
+    // Guest-side visual driven by snapshot data (null hides the flame).
+    setSolFlameVisual(x, z, dx, dz, dist, radius) {
+        if (!this.solFlameMesh) return;
+        if (x === null || x === undefined) { this.solFlameMesh.visible = false; return; }
+        const frontDist = this.size + (dist || 0);
+        this.solFlameMesh.visible = true;
+        this.solFlameMesh.position.set(x + dx * frontDist, 6, z + dz * frontDist);
+        this.solFlameMesh.rotation.y = Math.atan2(dx, dz);
+        this.solFlameMesh.scale.set(radius * 0.8, radius * 0.65, radius * 1.15);
+    }
+
     resolveWallStuck(obstacles) {
         for (let obs of obstacles) {
             const wallTopY = obs.mesh.position.y + 5;
@@ -432,7 +540,6 @@ export class Player {
             if (this.bleedTimer % 60 === 0) this.takeDamage(2, null);
         }
         if (this.highlightTimer > 0) this.highlightTimer--;
-        if (this.sonicShieldTimer > 0) this.sonicShieldTimer--;
 
         // Edge detection once per tick, shared by every character's abilities.
         const fresh1 = this.controls.ability1 && !this.prevAbility1;
@@ -465,7 +572,7 @@ export class Player {
 
         let want = 0x000000;
         if (this.highlightTimer > 0) want = 0xff0000;
-        else if (this.sonicShieldTimer > 0) want = 0x2288ff;
+        else if (this.sonicBoomTimer > 0) want = 0x2288ff;
         else if (this.creamDashTimer > 0) want = 0x00aaff;
         else if (this.characterName === 'Gaster' && this.gasterTpState === 'windup') want = 0xaa00ff;
         else if (this.invertedControlsTimer > 0) want = 0xff00ff;
@@ -489,11 +596,43 @@ export class Player {
             dz = 0;
         }
 
+        // Staggered by a knockback: the launch owns your movement for a moment.
+        if (this.knockbackStagger > 0) {
+            this.knockbackStagger--;
+            dx = 0;
+            dz = 0;
+            this.velocity.x *= 0.8;
+            this.velocity.z *= 0.8;
+        }
+
+        // Blaze's Sol Flame roots her while the flame wave is streaming.
+        if (this.solFlameState === 'active') {
+            dx = 0;
+            dz = 0;
+            this.velocity.x *= 0.7;
+            this.velocity.z *= 0.7;
+        }
+
         let currentSpeed = this.speed;
-        if (this.dashActive > 0) { currentSpeed *= 2.0; this.dashActive--; }
-        if (this.hitSpeedBoost > 0) { currentSpeed *= 1.3; this.hitSpeedBoost--; }
+        if (this.dashActive > 0) { currentSpeed *= this.dashMultiplier || 2.0; this.dashActive--; }
+        if (this.hitSpeedBoost > 0) {
+            currentSpeed *= this.hitSpeedMult;
+            this.hitSpeedBoost--;
+            // Parry sets a stronger multiplier; drop it when the boost ends so
+            // it never leaks into later m1 / lunge speed boosts.
+            if (this.hitSpeedBoost === 0) this.hitSpeedMult = 1.3;
+        }
         if (this.endlagTimer > 0) { currentSpeed *= (1 - this.endlagStrength); this.endlagTimer--; }
         if (this.fireBoostFrames > 0) { currentSpeed *= this.fireBoostMult; this.fireBoostFrames--; }
+        if (this.hazardSlowFrames > 0) {
+            currentSpeed *= this.hazardSlowMult;
+            this.hazardSlowFrames--;
+            this.noiseCd--;
+            if (this.noiseCd <= 0 && gameManager.emitNoise) {
+                this.noiseCd = 60;
+                gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 32);
+            }
+        }
 
         if (this.ability1Cooldown > 0) this.ability1Cooldown--;
         if (this.ability2Cooldown > 0) this.ability2Cooldown--;
@@ -508,19 +647,47 @@ export class Player {
                 this.sonicWindup--;
                 if (this.sonicWindup <= 0) {
                     this.dashActive = this.config.abilities.dash.duration;
+                    this.dashMultiplier = this.config.abilities.dash.multiplier;
                     this.ability1Cooldown = this.config.abilities.dash.cooldown;
                     this.applyEndlag(this.config.abilities.dash);
                     gameManager.audio.playSfx('Sonic', this.config.abilities.dash.sfx);
+                    gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 40);
                 }
             } else if (a1Edge && this.ability1Cooldown <= 0) {
                 this.sonicWindup = this.config.abilities.dash.windup;
             }
 
-            // Insta-Shield (Ab2): brief window that eats the next hit.
-            if (a2Edge && this.ability2Cooldown <= 0 && this.sonicShieldTimer <= 0) {
-                this.sonicShieldTimer = this.config.abilities.shield.window;
-                this.ability2Cooldown = this.config.abilities.shield.cooldown;
-                gameManager.audio.playSfx('Sonic', this.config.abilities.shield.sfx);
+            // Sonic Boom (Ab2): short windup, then a shockwave that knocks
+            // the killer back and slows them.
+            if (this.sonicBoomTimer > 0) {
+                this.sonicBoomTimer--;
+                if (this.sonicBoomTimer <= 0) {
+                    const boom = this.config.abilities.boom;
+                    const bx = this.mesh.position.x;
+                    const bz = this.mesh.position.z;
+                    for (const k of killers) {
+                        const kdx = k.mesh.position.x - bx;
+                        const kdz = k.mesh.position.z - bz;
+                        const reach = boom.radius + k.size;
+                        if (kdx * kdx + kdz * kdz > reach * reach) continue;
+                        k.applyKnockback(kdx, kdz, boom.knockback);
+                        k.slowFrames = Math.max(k.slowFrames || 0, boom.slowDuration);
+                        k.slowMult = boom.slowMult;
+                    }
+                    this.sonicBoomFx = 18;
+                    if (this.boomMesh) {
+                        this.boomMesh.visible = true;
+                        this.boomMesh.position.set(bx, 6.2, bz);
+                        this.boomMesh.scale.setScalar(1);
+                        this.boomMesh.material.opacity = 0.7;
+                    }
+                    gameManager.audio.playSfx('Sonic', boom.sfx);
+                    gameManager.emitNoise && gameManager.emitNoise(bx, bz, 45);
+                }
+            }
+            if (a2Edge && this.ability2Cooldown <= 0 && this.sonicBoomTimer <= 0) {
+                this.sonicBoomTimer = this.config.abilities.boom.windup;
+                this.ability2Cooldown = this.config.abilities.boom.cooldown;
             }
         }
         else if (this.characterName === 'Knuckles') {
@@ -541,6 +708,7 @@ export class Player {
                 this.punchTimer = this.config.abilities.punch.windupDuration;
                 this.ability2Cooldown = this.config.abilities.punch.cooldown;
                 gameManager.audio.playSfx('Knuckles', this.config.abilities.punch.sfx);
+                gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 48);
             }
             if (this.punchState === 'windup') {
                 currentSpeed *= 0.5;
@@ -548,39 +716,47 @@ export class Player {
                 if (this.punchTimer <= 0) {
                     this.punchState = 'punching';
                     this.punchTimer = this.config.abilities.punch.activeDuration;
+                    // Lock the punch direction and spawn ONE hitbox for the
+                    // whole active window (was spawning one every tick).
+                    _dir.set(dx, 0, dz);
+                    if (_dir.lengthSq() === 0) _dir.set(Math.sin(this.mesh.rotation.y), 0, Math.cos(this.mesh.rotation.y));
+                    else _dir.normalize();
+                    const hw = this.config.abilities.punch.hitboxWidth || 15;
+                    const hd = this.config.abilities.punch.hitboxDepth || 15;
+                    gameManager.spawnHitbox(
+                        this.mesh.position.x + _dir.x * 8,
+                        this.mesh.position.z + _dir.z * 8,
+                        0, this.config.abilities.punch.activeDuration, this, 'knuckles_punch', 0, null, 'box', hw, hd);
                 }
             }
             if (this.punchState === 'punching') {
                 currentSpeed *= this.config.abilities.punch.multiplier;
-                _dir.set(dx, 0, dz);
-                if (_dir.lengthSq() === 0) _dir.set(Math.sin(this.mesh.rotation.y), 0, Math.cos(this.mesh.rotation.y));
-                else _dir.normalize();
-                const hx = this.mesh.position.x + _dir.x * 8;
-                const hz = this.mesh.position.z + _dir.z * 8;
-
-                const hw = this.config.abilities.punch.hitboxWidth || 15;
-                const hd = this.config.abilities.punch.hitboxDepth || 15;
-                gameManager.spawnHitbox(hx, hz, 0, 5, this, 'knuckles_punch', 0, null, 'box', hw, hd);
-
                 this.punchTimer--;
                 if (this.punchTimer <= 0) this.punchState = 'idle';
             }
         }
         else if (this.characterName === 'Tails') {
+            // Hold to charge, release to fire. Starting a charge needs a fresh
+            // press, so holding the key never auto-fires another shot.
             if (this.controls.ability1 && this.ability1Cooldown <= 0) {
                 if (!this.gunCharging) {
-                    this.gunCharging = true;
-                    this.gunChargeTimer = 0;
+                    if (a1Edge) {
+                        this.gunCharging = true;
+                        this.gunChargeTimer = 0;
+                    }
                 }
-                if (this.gunChargeTimer < this.config.abilities.gun.maxCharge) this.gunChargeTimer++;
-                currentSpeed *= 0.5;
+                if (this.gunCharging) {
+                    if (this.gunChargeTimer < this.config.abilities.gun.maxCharge) this.gunChargeTimer++;
+                    currentSpeed *= 0.5;
+                }
             } else if (this.gunCharging) {
                 const chargeRatio = Math.min(this.gunChargeTimer / this.config.abilities.gun.maxCharge, 1);
-                const finalStun = this.config.abilities.gun.stunDuration + (chargeRatio * 120);
+                const finalStun = this.config.abilities.gun.stunDuration + (chargeRatio * (this.config.abilities.gun.bonusStun ?? 120));
                 _dir.set(dx, 0, dz);
                 if (_dir.lengthSq() === 0) _dir.set(Math.sin(this.mesh.rotation.y), 0, Math.cos(this.mesh.rotation.y));
                 else _dir.normalize();
                 gameManager.spawnProjectile(this.mesh.position.x, this.mesh.position.z, _dir.x, _dir.z, this, finalStun, this.config.abilities.gun.projectileSpeed);
+                gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 45);
                 this.ability1Cooldown = this.config.abilities.gun.cooldown;
                 this.gunCharging = false;
                 // Endlag applies once, on release (was re-applied every charge tick).
@@ -588,7 +764,7 @@ export class Player {
                 gameManager.audio.playSfx('Tails', this.config.abilities.gun.sfx);
             }
 
-            if (this.controls.ability2 && this.flyCharges > 0 && this.flyCooldown <= 0 && this.flyChargeCooldown <= 0) {
+            if (a2Edge && this.flyCharges > 0 && this.flyCooldown <= 0 && this.flyChargeCooldown <= 0) {
                 this.flyCharges--;
                 this.flyChargeCooldown = this.config.abilities.fly.chargeCooldown;
                 this.vertVel = this.config.abilities.fly.boost;
@@ -612,6 +788,7 @@ export class Player {
                     }
                 }
                 gameManager.audio.playSfx('Tails', this.config.abilities.fly.sfx);
+                gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 35);
             }
 
             if (this.flyCooldown > 0) {
@@ -647,6 +824,7 @@ export class Player {
                 if (this.gasterTpTimer <= 0) {
                     if (this.performBlink(blink.distance, obstacles)) {
                         this.ability1Cooldown = blink.cooldown;
+                        gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 42);
                     }
                     this.gasterTpState = 'idle';
                 }
@@ -662,6 +840,8 @@ export class Player {
             const dash = this.config.abilities.dash;
             if (this.creamDashTimer > 0) {
                 this.creamDashTimer--;
+                // The damage reduction lasts only while the dash is active.
+                if (this.creamDashTimer <= 0) this.dashDamageReduction = 0;
 
                 dx = this.dashDir.x;
                 dz = this.dashDir.z;
@@ -673,8 +853,7 @@ export class Player {
                         const kbl = Math.hypot(kbx, kbz);
                         if (kbl > 0.01) { kbx /= kbl; kbz /= kbl; }
                         else { kbx = Math.sin(this.mesh.rotation.y); kbz = Math.cos(this.mesh.rotation.y); }
-                        k.mesh.position.x += kbx * dash.knockback;
-                        k.mesh.position.z += kbz * dash.knockback;
+                        k.applyKnockback && k.applyKnockback(kbx, kbz, dash.knockback);
                         this.dashActive = 0;
                         this.creamDashTimer = 0;
                         this.dashDamageReduction = 0;
@@ -684,6 +863,7 @@ export class Player {
             }
             if (a2Edge && this.ability2Cooldown <= 0 && this.creamDashTimer <= 0) {
                 this.dashActive = dash.duration;
+                this.dashMultiplier = 2.0;
                 this.creamDashTimer = dash.duration;
                 this.dashDamageReduction = dash.dmgReduction;
                 this.ability2Cooldown = dash.cooldown;
@@ -693,6 +873,8 @@ export class Player {
                 else { ddx = Math.sin(this.mesh.rotation.y); ddz = Math.cos(this.mesh.rotation.y); }
                 this.dashDir = { x: ddx, z: ddz };
                 this.applyEndlag(dash);
+                gameManager.audio.playSfx('Cream', 'dash');
+                gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 42);
             }
 
             if (this.healState === 'idle') {
@@ -708,6 +890,8 @@ export class Player {
                     this.qteCount = 0;
                     this.ability1Cooldown = heal.cooldown;
                     this.applyEndlag(heal);
+                    gameManager.audio.playSfx('Cream', 'heal');
+                    gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 25);
                 }
             } else {
                 this.healTimer--;
@@ -808,38 +992,60 @@ export class Player {
                     this.mesh.position.z + Math.cos(this.mesh.rotation.y) * placeDist
                 );
                 gameManager.audio.playSfx('Blaze', 'firewall');
+                gameManager.emitNoise && gameManager.emitNoise(this.mesh.position.x, this.mesh.position.z, 40);
             }
 
-            if (this.controls.ability2 && this.ability2Cooldown <= 0 && this.solFlameTimer <= 0) {
-                this.solFlameTimer = sf.duration;
-                this.solFlameHit = new Set();
-                this.ability2Cooldown = sf.cooldown;
-                gameManager.audio.playSfx('Blaze', 'sol_flame');
-            }
-
-            if (this.solFlameTimer > 0) {
-                this.solFlameTimer--;
-                if (this.flameAura) {
-                    this.flameAura.visible = this.mesh.visible;
-                    this.flameAura.position.copy(this.mesh.position);
-                }
-                const auraRadius = this.config.size + 4;
+            // Sol Flame (AB2): channeled flame wave. Blaze is rooted while the
+            // hitbox streams outward at a constant speed; taking a hit cancels it.
+            if (this.solFlameState === 'active') {
+                this.solFlameDist += sf.speed;
+                const frontX = this.mesh.position.x + this.solFlameDir.x * (this.size + this.solFlameDist);
+                const frontZ = this.mesh.position.z + this.solFlameDir.z * (this.size + this.solFlameDist);
                 for (const k of killers) {
-                    const kdx = k.mesh.position.x - this.mesh.position.x;
-                    const kdz = k.mesh.position.z - this.mesh.position.z;
-                    const reach = auraRadius + k.size;
+                    if (this.solFlameHit.has(k)) continue;
+                    const kdx = k.mesh.position.x - frontX;
+                    const kdz = k.mesh.position.z - frontZ;
+                    const reach = sf.hitRadius + k.size;
                     if (kdx * kdx + kdz * kdz > reach * reach) continue;
-                    if (!this.solFlameHit.has(k)) {
-                        this.solFlameHit.add(k);
-                        const kl = Math.hypot(kdx, kdz) || 1;
-                        k.mesh.position.x += (kdx / kl) * sf.knockback;
-                        k.mesh.position.z += (kdz / kl) * sf.knockback;
-                    }
-                    k.slowFrames = 8;
-                    k.slowMult = sf.speedDebuf;
+                    this.solFlameHit.add(k);
+                    if (k.applyKnockback) k.applyKnockback(this.solFlameDir.x, this.solFlameDir.z, sf.knockback);
+                    k.slowFrames = Math.max(k.slowFrames || 0, sf.slowDuration);
+                    k.slowMult = sf.slowMult;
                 }
-            } else if (this.flameAura) {
-                this.flameAura.visible = false;
+                if (this.solFlameDist >= sf.range) this.endSolFlame();
+            } else if (a2Edge && this.ability2Cooldown <= 0) {
+                this.startSolFlame(sf, gameManager, dx, dz);
+            }
+        }
+
+        // Sol Flame front visual: follows the moving hitbox while active.
+        if (this.solFlameMesh) {
+            if (this.solFlameState === 'active') {
+                const sfv = this.config.abilities.SolFlame;
+                const frontDist = this.size + this.solFlameDist;
+                const fx = this.mesh.position.x + this.solFlameDir.x * frontDist;
+                const fz = this.mesh.position.z + this.solFlameDir.z * frontDist;
+                this.solFlameMesh.visible = true;
+                this.solFlameMesh.position.set(fx, 6, fz);
+                this.solFlameMesh.rotation.y = Math.atan2(this.solFlameDir.x, this.solFlameDir.z);
+                const t = 1 - this.solFlameDist / Math.max(1, sfv.range);
+                const sc = 0.7 + t * 0.45;
+                this.solFlameMesh.scale.set(sfv.hitRadius * 0.8 * sc, sfv.hitRadius * 0.65 * sc, sfv.hitRadius * 1.15 * sc);
+                this.solFlameMesh.material.opacity = 0.65 + 0.2 * Math.sin(this.solFlameDist * 1.4);
+            }
+        }
+
+        // Sonic Boom shockwave ring: expands and fades over 18 ticks.
+        if (this.sonicBoomFx > 0) {
+            this.sonicBoomFx--;
+            if (this.boomMesh) {
+                if (this.sonicBoomFx <= 0) {
+                    this.boomMesh.visible = false;
+                } else {
+                    const t = 1 - this.sonicBoomFx / 18;
+                    this.boomMesh.scale.setScalar(1 + t * (this.config.abilities.boom.radius - 1));
+                    this.boomMesh.material.opacity = 0.7 * (1 - t);
+                }
             }
         }
 
@@ -856,17 +1062,37 @@ export class Player {
             }
         }
 
-        let targetVx = dx * currentSpeed;
-        let targetVz = dz * currentSpeed;
+        // Per-character acceleration / braking curve. Holding a direction ramps
+        // toward top speed; releasing brakes smoothly instead of stopping dead.
+        const move = this.config.move || {};
+        const accel = (this.dashActive > 0 || this.creamDashTimer > 0) ? 0.55 : (move.accel ?? 0.22);
+        const decel = move.decel ?? 0.18;
+        const turn = move.turn ?? 0.35;
+        const moving = (dx !== 0 || dz !== 0);
+        const targetVx = dx * currentSpeed;
+        const targetVz = dz * currentSpeed;
 
-        this.velocity.x += (targetVx - this.velocity.x) * this.acceleration;
-        this.velocity.z += (targetVz - this.velocity.z) * this.acceleration;
+        if (moving) {
+            this.velocity.x += (targetVx - this.velocity.x) * accel;
+            this.velocity.z += (targetVz - this.velocity.z) * accel;
+        } else {
+            this.velocity.x -= this.velocity.x * decel;
+            this.velocity.z -= this.velocity.z * decel;
+            if (Math.abs(this.velocity.x) < 0.02) this.velocity.x = 0;
+            if (Math.abs(this.velocity.z) < 0.02) this.velocity.z = 0;
+        }
 
-        if (dx === 0) this.velocity.x *= this.damping;
-        if (dz === 0) this.velocity.z *= this.damping;
+        // A carried survivor is moved by Tails; skip own integration so the
+        // two do not fight over the same position.
+        if (this.isCarried) {
+            this.velocity.set(0, 0, 0);
+            this.knockbackVel.set(0, 0, 0);
+            return;
+        }
 
-        let nextX = this.mesh.position.x + this.velocity.x;
-        let nextZ = this.mesh.position.z + this.velocity.z;
+        let nextX = this.mesh.position.x + this.velocity.x + this.knockbackVel.x;
+        let nextZ = this.mesh.position.z + this.velocity.z + this.knockbackVel.z;
+        decayKnockback(this);
 
         let collideX = false, collideZ = false;
         let groundHeight = 6;
@@ -888,10 +1114,10 @@ export class Player {
         }
 
         if (!collideX) this.mesh.position.x = nextX;
-        else this.velocity.x = 0;
+        else { this.velocity.x = 0; this.knockbackVel.x = 0; }
 
         if (!collideZ) this.mesh.position.z = nextZ;
-        else this.velocity.z = 0;
+        else { this.velocity.z = 0; this.knockbackVel.z = 0; }
 
         // A carried survivor's vertical motion is driven entirely by Tails.
         if (!this.isCarried) {
@@ -919,7 +1145,7 @@ export class Player {
             const targetRot = Math.atan2(this.velocity.x, this.velocity.z);
             let rotDelta = targetRot - this.mesh.rotation.y;
             rotDelta = Math.atan2(Math.sin(rotDelta), Math.cos(rotDelta));
-            this.mesh.rotation.y += rotDelta * 0.35;
+            this.mesh.rotation.y += rotDelta * turn;
         }
     }
 }

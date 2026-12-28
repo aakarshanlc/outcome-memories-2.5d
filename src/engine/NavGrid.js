@@ -7,8 +7,10 @@ export function clearNavGridCache() {
 }
 
 export function buildNavGrid(obstacles, inflate = 3.5, cell = 4, min = -100, size = 50) {
-    let grid = gridCache.get(inflate);
-    if (grid) return grid;
+    // The cache is keyed by inflation AND by the obstacle list it was built
+    // from. Without the identity check a rebuilt map reused the old grid.
+    let entry = gridCache.get(inflate);
+    if (entry && entry.obstacles === obstacles) return entry.grid;
     const blocked = new Uint8Array(size * size);
     for (let obs of obstacles) {
         if (obs.sunk) continue; // Crushers flushed into the floor are walkable
@@ -28,7 +30,7 @@ export function buildNavGrid(obstacles, inflate = 3.5, cell = 4, min = -100, siz
         }
     }
     const cached = { blocked, cell, min, size };
-    gridCache.set(inflate, cached);
+    gridCache.set(inflate, { obstacles, grid: cached });
     return cached;
 }
 

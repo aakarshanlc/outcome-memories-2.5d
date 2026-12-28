@@ -15,7 +15,7 @@ import { WebSocketServer } from 'ws';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(__dirname, '..', 'dist');
-const PORT = Number(process.env.PORT) || 9000;
+const PORT = Number(process.env.PORT) || 8788;
 // Keep in sync with `base` in vite.config.js: the build emits asset URLs under
 // this prefix, so strip it when the server hosts the game at the root.
 const BASE = '/outcome-memories-2.5d/';
@@ -153,7 +153,7 @@ wss.on('connection', (ws) => {
         switch (msg.t) {
             case 'create': {
                 const code = makeCode();
-                const room = { code, hostId: myId, players: new Map(), setup: null };
+                const room = { code, hostId: myId, players: new Map(), setup: null, started: false };
                 rooms.set(code, room);
                 room.players.set(myId, ws);
                 myRoom = room;
@@ -169,6 +169,8 @@ wss.on('connection', (ws) => {
                 const room = rooms.get(code);
                 if (!room) { send(ws, { t: 'error', msg: 'Room not found' }); return; }
                 if (room.players.size >= 4) { send(ws, { t: 'error', msg: 'Room is full' }); return; }
+                // No mid-match joins: a late guest would never receive the start.
+                if (room.started) { send(ws, { t: 'error', msg: 'Match already in progress' }); return; }
                 room.players.set(myId, ws);
                 myRoom = room;
                 playerNames.set(myId, String(msg.name || 'Player').slice(0, 20));
@@ -181,6 +183,8 @@ wss.on('connection', (ws) => {
                 // Host publishes lobby configuration; everyone renders it.
                 if (!myRoom || myRoom.hostId !== myId) return;
                 myRoom.setup = msg.setup;
+                // Host is back in the lobby: the room accepts new guests again.
+                myRoom.started = false;
                 broadcast(myRoom, { t: 'lobby', setup: msg.setup }, myId);
                 break;
             }
@@ -194,6 +198,7 @@ wss.on('connection', (ws) => {
             case 'start': {
                 if (!myRoom || myRoom.hostId !== myId) return;
                 myRoom.setup = msg.setup;
+                myRoom.started = true;
                 broadcast(myRoom, { t: 'start', setup: msg.setup }, myId);
                 break;
             }

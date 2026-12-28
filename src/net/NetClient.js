@@ -70,6 +70,7 @@ export class NetClient {
         this.hostConn = null;    // guest: connection to the host
         this.hostName = '';
         this._hostSetup = null;  // last lobby payload, for late joiners (server parity)
+        this._hostStarted = false; // peer host: refuse joins while a match runs
 
         // Callbacks (set by GameManager):
         this.onRoster = null;    // (players: [{id, name}])
@@ -258,11 +259,14 @@ export class NetClient {
     }
 
     _hostAdmit(conn, msg) {
-        if (this.conns.size >= 3) {
-            try { conn.send(JSON.stringify({ t: 'error', msg: 'Room is full' })); } catch (e) { /* ignore */ }
+        const reject = (text) => {
+            try { conn.send(JSON.stringify({ t: 'error', msg: text })); } catch (e) { /* ignore */ }
             setTimeout(() => { try { conn.close(); } catch (e) { /* ignore */ } }, 50);
             return false;
-        }
+        };
+        if (this.conns.size >= 3) return reject('Room is full');
+        // No mid-match joins: a late guest would never receive the start.
+        if (this._hostStarted) return reject('Match already in progress');
         const name = String(msg.name || 'Player').slice(0, 20);
         this.conns.set(conn.peer, { conn, name });
         try { conn.send(JSON.stringify({ t: 'joined', code: this.roomCode, id: conn.peer })); } catch (e) { /* ignore */ }
@@ -480,13 +484,13 @@ export class NetClient {
     }
 
     sendLobby(setup) {
-        if (this.transport === 'peer' && this.isHost) this._hostSetup = setup;
+        if (this.transport === 'peer' && this.isHost) { this._hostSetup = setup; this._hostStarted = false; }
         this._send({ t: 'lobby', setup });
     }
     sendPick(char) { this._send({ t: 'pick', char }); }
     sendRole(role) { this._send({ t: 'role', role }); }
     sendStart(setup) {
-        if (this.transport === 'peer' && this.isHost) this._hostSetup = setup;
+        if (this.transport === 'peer' && this.isHost) { this._hostSetup = setup; this._hostStarted = true; }
         this._send({ t: 'start', setup });
     }
     sendInput(mask) { this._send({ t: 'in', m: mask }); }

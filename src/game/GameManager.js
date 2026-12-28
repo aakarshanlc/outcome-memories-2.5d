@@ -17,6 +17,8 @@ import { buildNavGrid, computePath, clearNavGridCache } from '../engine/NavGrid.
 import { ViewportManager } from '../engine/Viewports.js';
 import { FireWall } from '../entities/FireWall.js';
 import { NetClient } from '../net/NetClient.js';
+import { MatchConfig, calcRoundTicks } from '../config/MatchVariables.js';
+import { getHazardNote } from '../config/MapVariables.js';
 
 // One simulation tick is exactly 1/60s: all game logic runs on this fixed step so
 // speed and timers never change with the display's refresh rate.
@@ -31,8 +33,8 @@ const emptyGamepadStates = {};
 const SNAP_EVERY = 2;
 
 // Player visual-flag bits in snapshots.
-const FL_HL = 1, FL_ROOT = 2, FL_INV = 4, FL_SHIELD = 8, FL_DASH = 16,
-      FL_GASTER = 32, FL_BLOCK = 64, FL_FLAME = 128;
+const FL_HL = 1, FL_ROOT = 2, FL_INV = 4, FL_BOOM = 8, FL_DASH = 16,
+      FL_GASTER = 32, FL_BLOCK = 64, FL_SOLF = 128;
 
 import sonicModelUrl from '../assets/models/Sonic/Sonic.dae';
 import sonicTextureUrl from '../assets/models/Sonic/PLAYER00.png';
@@ -50,6 +52,8 @@ import gasterModelUrl from '../assets/models/Gaster/gaster.glb';
 const _kb = new THREE.Vector3();
 
 const CRUSHER_STATES = ['sunk', 'rising', 'raised', 'warn', 'sinking'];
+const DOOR_STATES = ['open', 'warn', 'closing', 'closed', 'opening'];
+const MATCH_PHASES = ['PREP', 'ROUND', 'LMS', 'RING', 'GAME_OVER'];
 
 export class GameManager {
     constructor() {
@@ -109,6 +113,23 @@ export class GameManager {
         this.navLine = null;
         this.navRebuildCd = 6;
 
+        // ---- Match state ----
+        this.matchPhase = 'ROUND';
+        this.phase = 'ROUND';
+        this.matchTimer = 0;
+        this.roundDuration = 0;
+        this.prepTimer = 0;
+        this.lmsTimer = 0;
+        this.ringTimer = 0;
+        this.escalationDone = false;
+        this._roundTimeUpToast = false;
+        this.escapeActive = false;
+        this.escapeX = 0;
+        this.escapeZ = 0;
+        this.escapeProgress = [];
+        this.noises = [];
+        this._patrolPoints = null;
+
         this.state = 'MENU';
         this.keys = {};
         this.gamepadStates = {};
@@ -124,7 +145,7 @@ export class GameManager {
 
         this.gameSetup = {
             survivorCount: 1,
-            selectedSurvivors: ['Sonic', 'Tails', 'Knuckles', 'Blaze'],
+            selectedSurvivors: ['Sonic', 'Tails', 'Knuckles', 'Cream', 'Blaze'],
             selectedKillerType: 'Tripwire',
             killerPlayer: 2,
             killerIsAI: false,
@@ -539,7 +560,8 @@ export class GameManager {
 
     initializeGame() {
         this.state = 'PLAYING';
-        this.phase = 'ROUND';
+        this.phase = 'PREP';
+        this.matchPhase = 'PREP';
 
         this.players.forEach(p => {
             if (p.destroy) p.destroy();
@@ -718,11 +740,32 @@ export class GameManager {
         this.ui.initHUD();
         this.totalSurvivors = this.players.length;
 
-        this.gameTimer = (this.totalSurvivors * 30 + 30) * 60;
-        this.lmsTimer = 60 * 60;
-        this.ringTimer = 15 * 60;
+        // Round length comes from the survivor count at match start only.
+        const solo = this.totalSurvivors <= 1;
+        this.roundDuration = calcRoundTicks(this.totalSurvivors);
+        this.matchTimer = this.roundDuration;
+        this.prepTimer = MatchConfig.prepTicks;
+        this.matchPhase = solo ? 'LMS' : 'PREP';
+        this.phase = this.matchPhase;
+        this.lmsTimer = solo ? MatchConfig.lmsTicks : 0;
+        this.ringTimer = 0;
+        this.escalationDone = false;
+        this._roundTimeUpToast = false;
+        this.escapeActive = false;
+        this.escapeX = 0;
+        this.escapeZ = 0;
+        this.escapeProgress = this.players.map(() => 0);
+        this.noises = [];
+        this._patrolPoints = null;
+        this.mapManager.hazardSpeed = 1;
+        // Debug cheats never carry over from the previous match.
+        this.dev.freezeTimers = false;
+        this._lastSentMask = -1;
+        this._clientInputTick = 0;
 
         this.lastSnapTime = performance.now();
+        this.tickAcc = 0;
+        this.lastLoopTime = 0;
         this.startBgWatchdog();
 
         if (clientMode) {
@@ -730,11 +773,13 @@ export class GameManager {
             return;
         }
 
-        if (this.totalSurvivors <= 1) {
-            this.phase = 'LMS';
+        this.audio.playMusic(this.gameSetup.selectedKillerType);
+        if (solo) {
+            // One survivor: no prepare and no round timer. Start LMS at once.
             this.playLmsMusic(this.players[0]);
+            this.ui.showToast('LAST MAN STANDING: survive 50 seconds, then reach the ring');
         } else {
-            this.audio.playMusic(this.gameSetup.selectedKillerType);
+            this.ui.showToast('PREPARE: ' + Math.round(this.prepTimer / 60) + ' seconds, no combat');
         }
     }
 
@@ -766,16 +811,56 @@ export class GameManager {
     }
 
     startBgWatchdog() {
-        if (this._bgTimer) { this._bgLast = performance.now(); return; }
+        // Always restart the backlog clock for a fresh match.
         this._bgLast = performance.now();
+        this._bgOwning = false;
+        this._bgSeenLoop = this.lastLoopTime;
+        if (this._bgTimer) return;
         this._bgTimer = setInterval(() => {
             const now = performance.now();
-            // rAF fired recently - the normal loop owns the tick.
-            if (now - this.lastLoopTime < 250) { this._bgLast = now; return; }
+            if (this.state !== 'PLAYING' || (this.mode === 'online' && !this.isHost)) {
+                // Not simulating here (menu / guest): reset, wait for next match.
+                this._bgOwning = false;
+                this._bgLast = now;
+                return;
+            }
+            if (this._bgOwning) {
+                // The render loop woke up since our last burst: hand control back.
+                if (this.lastLoopTime !== this._bgSeenLoop) {
+                    this._bgOwning = false;
+                    this._bgLast = now;
+                    return;
+                }
+            } else {
+                // rAF fired recently: the normal loop owns the tick.
+                if (now - this.lastLoopTime < 250) return;
+                // rAF has stalled (hidden / throttled tab): take over the clock,
+                // starting from the last tick the render loop produced.
+                this._bgOwning = true;
+                this._bgLast = this.lastLoopTime || now;
+                this.tickAcc = 0;
+            }
             let owed = Math.floor((now - this._bgLast) / TICK_MS);
-            if (owed > 90) owed = 90; // cap bursts after long stalls
-            for (let i = 0; i < owed; i++) this.tick();
-            this._bgLast = now;
+            if (owed <= 0) return;
+            if (owed > 240) {
+                // Very long stall (intensive tab throttling): run 4s and resync.
+                owed = 240;
+                this._bgLast = now;
+            } else {
+                // Advance by whole ticks only, so the leftover fraction carries
+                // over to the next call and the catch-up never drifts slow.
+                this._bgLast += owed * TICK_MS;
+            }
+            for (let i = 0; i < owed; i++) {
+                this.tick();
+                if (this.state !== 'PLAYING') break;
+            }
+            // Pretend the render loop ticked just now so it does not double-run
+            // the same time span when rAF comes back, and so the hand-back
+            // check above can tell the render loop apart from the watchdog.
+            this.lastLoopTime = performance.now();
+            this._bgSeenLoop = this.lastLoopTime;
+            this.tickAcc = 0;
         }, 50);
     }
 
@@ -798,6 +883,16 @@ export class GameManager {
         this.projectiles = [];
         this.fireWalls.forEach(w => w.destroy());
         this.fireWalls = [];
+        // Remove the match entities too, so no models or effects linger on the
+        // scene after leaving a match.
+        this.players.forEach(p => {
+            if (p.destroy) p.destroy();
+            this.engine.scene.remove(p.mesh);
+        });
+        this.players = [];
+        this.killers.forEach(k => k.destroy());
+        this.killers = [];
+        this.killer = null;
         this.audio.stopMusic();
         this.ui.hidePauseOverlay && this.ui.hidePauseOverlay();
     }
@@ -827,6 +922,7 @@ export class GameManager {
     endGame(title, subtitle, summary = [], fromNet = false) {
         this.state = 'GAME_OVER';
         this.phase = 'GAME_OVER';
+        this.matchPhase = 'GAME_OVER';
         if (this.ring) { this.ring.destroy(); this.ring = null; }
         if (this.arrow) { this.arrow.destroy(); this.arrow = null; }
         this.audio.stopMusic();
@@ -864,7 +960,13 @@ export class GameManager {
             co: opts.color || 0xffff00,
             st: opts.stun || 0,
             rt: opts.root || 0,
-            dm: opts.damage || 0
+            dm: opts.damage || 0,
+            kb: opts.knockback || 0,
+            sl: opts.slow || 0,
+            sm: opts.slowMult || 1,
+            br: opts.burstRadius || 0,
+            ma: opts.maxAge || 0,
+            sc: opts.scale || 1
         });
         return proj;
     }
@@ -883,20 +985,9 @@ export class GameManager {
 
     devSkipPhase() {
         if (this.state !== 'PLAYING' || !this.isHost) return;
-        const alive = this.players.filter(p => p.health > 0 && !p.escaped);
-        if (this.phase === 'ROUND') {
-            if (alive.length === 1) {
-                this.phase = 'LMS';
-                this.playLmsMusic(alive[0]);
-            } else {
-                this.phase = 'RING';
-                const rSpawn = this.findSafeSpawn(this.mapManager.obstacles, -80, 80);
-                this.spawnRingAt(rSpawn.x, rSpawn.z);
-            }
-        } else if (this.phase === 'LMS') {
-            this.phase = 'RING';
-            const rSpawn = this.findSafeSpawn(this.mapManager.obstacles, -80, 80);
-            this.spawnRingAt(rSpawn.x, rSpawn.z);
+        if (this.matchPhase === 'PREP') { this.prepTimer = 0; return; }
+        if (this.matchPhase === 'ROUND' || this.matchPhase === 'LMS') {
+            this.openRing();
         }
     }
 
@@ -920,6 +1011,7 @@ export class GameManager {
             p.gunCharging = false;
             p.gunChargeTimer = 0;
             p.punchState = 'idle';
+            if (p.solFlameState === 'active') p.endSolFlame();
         });
         this.killers.forEach(k => {
             k.ability1Cooldown = 0;
@@ -970,6 +1062,8 @@ export class GameManager {
 
     updateSurvivorAI(p) {
         if (p.health <= 0 || p.escaped) return;
+        const c = p.controls;
+        c.m1 = false;
 
         let killer = null, killerDist = Infinity;
         for (const k of this.killers) {
@@ -978,104 +1072,147 @@ export class GameManager {
         }
         if (!killer) return;
 
-        const HALF_MAP = 90;
-        const state = this.aiStates.get(p) || { goal: null, path: null, idx: 1, goalTimer: 0, pathTimer: 0, lastX: null, lastZ: null, progressTimer: 0 };
+        const px = p.mesh.position.x, pz = p.mesh.position.z;
+        const kx = killer.mesh.position.x, kz = killer.mesh.position.z;
+        const state = this.aiStates.get(p) || {
+            mode: 'evade', goal: null, path: null, idx: 1,
+            goalTimer: 0, pathTimer: 0, lastX: null, lastZ: null, progressTimer: 0
+        };
         this.aiStates.set(p, state);
 
-        const repickGoal = () => {
+        // Different characters take different risks: Knuckles holds his ground,
+        // Cream and Tails run as soon as the killer is close.
+        const caution = { Sonic: 24, Tails: 26, Knuckles: 15, Cream: 28, Blaze: 20, Gaster: 18 }[p.characterName] || 22;
+        const danger = killerDist < caution && !(killer.stunned > 12);
+        const prep = this.matchPhase === 'PREP';
+
+        const setGoal = (mode, x, z, timer = 30) => {
+            const changed = !state.goal || Math.hypot(state.goal.x - x, state.goal.z - z) > 6;
+            state.mode = mode;
+            if (changed) {
+                state.goal = { x, z };
+                state.path = null;
+                state.pathTimer = 0;
+            }
+            state.goalTimer = timer;
+        };
+
+        const pickEvadeGoal = () => {
             const grid = buildNavGrid(this.mapManager.obstacles, p.size + 0.5);
-            const awayAngle = Math.atan2(p.mesh.position.z - killer.mesh.position.z, p.mesh.position.x - killer.mesh.position.x);
+            const awayAngle = Math.atan2(pz - kz, px - kx);
             let best = null, bestScore = -Infinity;
             for (const off of [0, 45, -45, 90, -90, 135, -135, 180]) {
                 const a = awayAngle + off * Math.PI / 180;
-                const gx = Math.max(-88, Math.min(88, killer.mesh.position.x + Math.cos(a) * HALF_MAP));
-                const gz = Math.max(-88, Math.min(88, killer.mesh.position.z + Math.sin(a) * HALF_MAP));
-                const distFromKiller = Math.hypot(gx - killer.mesh.position.x, gz - killer.mesh.position.z);
-                if (distFromKiller <= bestScore) continue;
-                const path = computePath(p.mesh.position.x, p.mesh.position.z, gx, gz, grid);
+                const gx = Math.max(-88, Math.min(88, kx + Math.cos(a) * 90));
+                const gz = Math.max(-88, Math.min(88, kz + Math.sin(a) * 90));
+                const fromKiller = Math.hypot(gx - kx, gz - kz);
+                const score = fromKiller - Math.hypot(gx - px, gz - pz) * 0.15;
+                if (score <= bestScore) continue;
+                const path = computePath(px, pz, gx, gz, grid);
                 if (!path) continue;
-                bestScore = distFromKiller;
-                best = { goal: { x: gx, z: gz }, path };
+                bestScore = score;
+                best = { x: gx, z: gz, path };
             }
             if (best) {
-                state.goal = best.goal;
+                state.mode = 'evade';
+                state.goal = { x: best.x, z: best.z };
                 state.path = best.path;
                 state.idx = 1;
-                state.pathTimer = 15;
-            } else {
-                state.goal = null;
-                state.path = null;
+                state.pathTimer = 12;
+                state.goalTimer = 24;
             }
         };
 
+        // ---- Decision pass ----
+        const ringMode = this.escapeActive && !!this.ring && killerDist >= caution + 6;
+        state.goalTimer--;
         state.progressTimer--;
         if (state.progressTimer <= 0) {
-            const moved = state.lastX === null ? Infinity : Math.hypot(p.mesh.position.x - state.lastX, p.mesh.position.z - state.lastZ);
-            state.lastX = p.mesh.position.x;
-            state.lastZ = p.mesh.position.z;
+            const moved = state.lastX === null ? Infinity : Math.hypot(px - state.lastX, pz - state.lastZ);
+            state.lastX = px; state.lastZ = pz;
             state.progressTimer = 45;
-            if (moved < 2) state.goalTimer = 0;
+            if (moved < 2 && state.mode !== 'holdEscape' && state.mode !== 'holdHeal') state.goalTimer = 0;
         }
 
-        const ringMode = this.phase === 'RING' && !!this.ring && killerDist >= 24;
-        state.goalTimer--;
-        if (state.goalTimer <= 0 || !state.goal || state.ringMode !== ringMode) {
+        if (danger) {
+            // Killer is close: drop the ring or support and run.
+            if (state.mode !== 'evade' || state.goalTimer <= 0) pickEvadeGoal();
+        } else if (state.goalTimer <= 0 || !state.goal) {
             if (ringMode) {
-                state.goal = { x: this.ring.mesh.position.x, z: this.ring.mesh.position.z };
-                state.pathTimer = 0;
-                state.goalTimer = 60;
+                setGoal('escape', this.escapeX, this.escapeZ, 45);
+            } else if (p.characterName === 'Cream' && p.ability1Cooldown <= 0) {
+                let hurt = null, hurtD = Infinity;
+                for (const o of this.players) {
+                    if (o === p || o.health <= 0 || o.escaped || o.health >= o.maxHealth * 0.6) continue;
+                    const d = Math.hypot(o.mesh.position.x - px, o.mesh.position.z - pz);
+                    if (d < hurtD && Math.hypot(o.mesh.position.x - kx, o.mesh.position.z - kz) > caution + 6) {
+                        hurtD = d; hurt = o;
+                    }
+                }
+                if (hurt) setGoal('support', hurt.mesh.position.x, hurt.mesh.position.z, 30);
+                else pickEvadeGoal();
             } else {
-                repickGoal();
-                state.goalTimer = 45;
+                pickEvadeGoal();
             }
-            state.ringMode = ringMode;
         }
 
-        if (state.goal && !state.ringMode) {
-            const goalToKiller = Math.hypot(state.goal.x - killer.mesh.position.x, state.goal.z - killer.mesh.position.z);
-            const pToGoal = Math.hypot(state.goal.x - p.mesh.position.x, state.goal.z - p.mesh.position.z);
-            if (goalToKiller < 25 || pToGoal < 8) state.goalTimer = 0;
+        // Goals that sit on the killer are abandoned early.
+        if (state.goal && state.mode !== 'evade' && state.mode !== 'support') {
+            const gk = Math.hypot(state.goal.x - kx, state.goal.z - kz);
+            if (gk < 14 && killerDist < 30) state.goalTimer = 0;
         }
 
-        state.pathTimer--;
-        if (state.pathTimer <= 0 || !state.path) {
-            const grid = buildNavGrid(this.mapManager.obstacles, p.size + 0.5);
-            state.path = computePath(p.mesh.position.x, p.mesh.position.z, state.goal.x, state.goal.z, grid);
-            state.idx = 1;
-            state.pathTimer = 15;
+        // ---- Interaction hold states ----
+        if (state.goal) {
+            const gd = Math.hypot(state.goal.x - px, state.goal.z - pz);
+            if (state.mode === 'escape' && gd < 4) state.mode = 'holdEscape';
+            else if (state.mode === 'support' && gd < 8) state.mode = 'holdHeal';
         }
 
+        // ---- Movement along the path ----
         let dir = null;
-        if (state.path && state.path.length) {
-            while (state.idx < state.path.length - 1 &&
-                   Math.hypot(state.path[state.idx].x - p.mesh.position.x, state.path[state.idx].z - p.mesh.position.z) < 5) {
-                state.idx++;
+        if (state.mode !== 'holdEscape' && state.mode !== 'holdHeal' && state.goal) {
+            state.pathTimer--;
+            if (state.pathTimer <= 0 || !state.path) {
+                const grid = buildNavGrid(this.mapManager.obstacles, p.size + 0.5);
+                state.path = computePath(px, pz, state.goal.x, state.goal.z, grid);
+                state.idx = 1;
+                state.pathTimer = 15;
             }
-            const wpt = state.path[Math.min(state.idx, state.path.length - 1)];
-            const wx = wpt.x - p.mesh.position.x;
-            const wz = wpt.z - p.mesh.position.z;
-            const wd = Math.hypot(wx, wz);
-            if (wd > 0.001) dir = { x: wx / wd, z: wz / wd };
+            if (state.path && state.path.length) {
+                while (state.idx < state.path.length - 1 &&
+                       Math.hypot(state.path[state.idx].x - px, state.path[state.idx].z - pz) < 5) state.idx++;
+                const wpt = state.path[Math.min(state.idx, state.path.length - 1)];
+                const wx = wpt.x - px, wz = wpt.z - pz;
+                const wd = Math.hypot(wx, wz);
+                if (wd > 0.001) dir = { x: wx / wd, z: wz / wd };
+            }
+            if (!dir) {
+                const gx = state.goal.x - px, gz = state.goal.z - pz;
+                const gd = Math.hypot(gx, gz);
+                if (gd > 2) dir = { x: gx / gd, z: gz / gd };
+            }
         }
-        if (!dir) {
-            dir = { x: (p.mesh.position.x - killer.mesh.position.x) / (killerDist || 1), z: (p.mesh.position.z - killer.mesh.position.z) / (killerDist || 1) };
+        if (state.mode === 'evade' && !dir) {
+            dir = { x: (px - kx) / (killerDist || 1), z: (pz - kz) / (killerDist || 1) };
         }
 
-        const c = p.controls;
-        c.right = dir.x > 0.3;
-        c.left = dir.x < -0.3;
-        c.down = dir.z > 0.3;
-        c.up = dir.z < -0.3;
+        c.right = !!dir && dir.x > 0.3;
+        c.left = !!dir && dir.x < -0.3;
+        c.down = !!dir && dir.z > 0.3;
+        c.up = !!dir && dir.z < -0.3;
         c.ability1 = false;
         c.ability2 = false;
 
         if (p.aiPulse1 > 0) { p.aiPulse1--; c.ability1 = true; }
         if (p.aiPulse2 > 0) { p.aiPulse2--; c.ability2 = true; }
-
         if (p.characterName === 'Cream' && p.qteActive) {
             const qte = p.config.abilities.heal;
             const progress = 1 - p.qteTimer / qte.qteWindow;
             if (progress >= p.qteZoneStart && progress <= p.qteZoneStart + qte.qteZoneWidth) c.ability1 = true;
+        }
+        if (p.characterName === 'Cream' && state.mode === 'holdHeal' && p.ability1Cooldown <= 0) {
+            p.aiPulse1 = 6;
         }
 
         if (killerDist > 32) return;
@@ -1083,6 +1220,7 @@ export class GameManager {
         switch (p.characterName) {
             case 'Sonic':
                 if (p.ability1Cooldown <= 0) p.aiPulse1 = 6;
+                if (p.ability2Cooldown <= 0 && killerDist < 20) p.aiPulse2 = 6;
                 break;
             case 'Tails':
                 if (p.flyCharges > 0 && p.flyCooldown <= 0 && p.flyChargeCooldown <= 0) p.aiPulse2 = 6;
@@ -1104,8 +1242,225 @@ export class GameManager {
             }
             case 'Blaze':
                 if (p.ability1Cooldown <= 0 && killerDist < 30) p.aiPulse1 = 6;
-                if (p.ability2Cooldown <= 0 && killerDist < 12) p.aiPulse2 = 6;
+                if (p.ability2Cooldown <= 0 && killerDist < 34 && p.solFlameState === 'idle') p.aiPulse2 = 6;
                 break;
+        }
+    }
+
+    // ================= MATCH FLOW =================
+
+    // Noise events: the only way the AI killer learns about things it cannot
+    // see. Loud abilities carry further than a quiet escape channel.
+    emitNoise(x, z, loud = 30) {
+        if (this.mode === 'online' && !this.isHost) return;
+        this.noises.push({ x, z, loud, frame: this.frameCount });
+        if (this.noises.length > 40) this.noises.shift();
+    }
+
+    getPatrolPoints() {
+        if (this._patrolPoints && this._patrolPoints.length) return this._patrolPoints;
+        const pts = [];
+        if (this.escapeActive) pts.push({ x: this.escapeX, z: this.escapeZ });
+        for (const c of [[-70, -70], [70, -70], [-70, 70], [70, 70], [0, 0]]) {
+            let blocked = false;
+            for (const obs of this.mapManager.obstacles) {
+                if (obs.sunk) continue;
+                if (checkCircleBoxCollision(c[0], c[1], 5, obs.x, obs.z, obs.w, obs.d)) { blocked = true; break; }
+            }
+            if (!blocked) pts.push({ x: c[0], z: c[1] });
+        }
+        this._patrolPoints = pts;
+        return pts;
+    }
+
+    myEscapeProgress() {
+        const e = this.myEntity || (this.players && this.players[0]);
+        const i = e ? this.players.indexOf(e) : -1;
+        return i >= 0 ? (this.escapeProgress[i] || 0) : 0;
+    }
+
+    // A survivor took a hit: the ring charge drops back to zero.
+    onSurvivorHit(p) {
+        if (this.escapeActive) {
+            const i = this.players.indexOf(p);
+            if (i >= 0) this.escapeProgress[i] = 0;
+        }
+    }
+
+    // Highest ring charge among the survivors still in play, as 0..1.
+    escapeFillFraction() {
+        let best = 0;
+        for (let i = 0; i < this.players.length; i++) {
+            const p = this.players[i];
+            if (p.health <= 0 || p.escaped) continue;
+            const v = this.escapeProgress[i] || 0;
+            if (v > best) best = v;
+        }
+        return Math.min(1, best / MatchConfig.escapeInteractTicks);
+    }
+
+    // Plain sentence that says what the current map hazard does.
+    mapHazardLine() {
+        const map = this.gameSetup.selectedMap;
+        const note = getHazardNote(map);
+        return note ? `${map}: ${note}` : map;
+    }
+
+    // Called when the LMS timer ends. Picks a clear spot far from the killer
+    // and opens the escape ring for a short window.
+    openRing() {
+        if (this.escapeActive || !this.isHost) return;
+        const obstacles = this.mapManager.obstacles;
+        const k = this.killer;
+        let best = null, bestScore = -Infinity;
+        for (let x = -80; x <= 80; x += 20) {
+            for (let z = -80; z <= 80; z += 20) {
+                let blocked = false;
+                for (const obs of obstacles) {
+                    if (obs.sunk) continue;
+                    if (checkCircleBoxCollision(x, z, 9, obs.x, obs.z, obs.w, obs.d)) { blocked = true; break; }
+                }
+                if (blocked) continue;
+                let score = Infinity;
+                if (k) score = Math.min(score, Math.hypot(x - k.mesh.position.x, z - k.mesh.position.z));
+                for (const p of this.players) {
+                    if (p.health > 0 && !p.escaped) score = Math.min(score, Math.hypot(x - p.mesh.position.x, z - p.mesh.position.z));
+                }
+                score += Math.random() * 10;
+                if (score > bestScore) { bestScore = score; best = { x, z }; }
+            }
+        }
+        if (!best) best = this.findSafeSpawn(obstacles, -70, 70);
+
+        this.escapeActive = true;
+        this.escapeX = best.x;
+        this.escapeZ = best.z;
+        this.escapeProgress = this.players.map(() => 0);
+        this.ringTimer = MatchConfig.ringTicks;
+        this.spawnRingAt(best.x, best.z);
+        this._patrolPoints = null;
+        this.setMatchPhase('RING');
+        this.ui.showToast('RING OPEN: step into the ring and stay inside for 1 second');
+        this.audio.playSfx('Map', 'jump_pad');
+    }
+
+    startLms() {
+        this.lmsTimer = MatchConfig.lmsTicks;
+        this.setMatchPhase('LMS');
+        const alive = this.players.find(p => p.health > 0 && !p.escaped);
+        if (alive) this.playLmsMusic(alive);
+    }
+
+    setMatchPhase(ph) {
+        if (this.matchPhase === ph) return;
+        this.matchPhase = ph;
+        this.phase = ph;
+        if (ph === 'GAME_OVER') return;
+        const messages = {
+            PREP: 'PREPARE: ' + Math.round(this.prepTimer / 60) + ' seconds, no combat',
+            ROUND: 'ROUND STARTED: ' + this.mapHazardLine(),
+            LMS: 'LAST MAN STANDING: survive ' + Math.round(MatchConfig.lmsTicks / 60) + ' seconds, then reach the ring',
+            RING: 'RING OPEN: step into the ring and stay inside for 1 second'
+        };
+        if (messages[ph] && this.ui && this.ui.showToast) this.ui.showToast(messages[ph]);
+    }
+
+    // Hazards run faster once 60% of the current timer is gone. Runs once.
+    checkEscalation(elapsed, total) {
+        if (this.escalationDone || total <= 0) return;
+        if (elapsed >= total * MatchConfig.escalationAt) {
+            this.escalationDone = true;
+            this.mapManager.hazardSpeed = MatchConfig.hazardBoost;
+            this.ui.showToast('HAZARDS FASTER: ' + this.mapHazardLine());
+        }
+    }
+
+    // Host-only match simulation. Runs once per tick before the snapshot.
+    // Flow: PREP (3s) -> ROUND -> LMS (50s) -> RING (10s).
+    // LMS starts ONLY when one survivor is left; the round timer never starts
+    // it. A match that starts with one survivor goes straight to LMS.
+    tickMatch() {
+        if (this.matchPhase === 'GAME_OVER' || this.state !== 'PLAYING') return;
+        const freeze = !!this.dev.freezeTimers;
+        const P = MatchConfig.phase;
+        const alive = this.players.filter(p => p.health > 0 && !p.escaped).length;
+
+        // ---- Phase timers ----
+        if (this.matchPhase === P.PREP) {
+            if (!freeze) this.prepTimer--;
+            if (this.prepTimer <= 0) this.setMatchPhase(P.ROUND);
+        } else if (this.matchPhase === P.ROUND) {
+            if (!freeze && this.matchTimer > 0) this.matchTimer--;
+            this.checkEscalation(this.roundDuration - this.matchTimer, this.roundDuration);
+            if (this.matchTimer <= 0 && !this._roundTimeUpToast) {
+                this._roundTimeUpToast = true;
+                this.ui.showToast('ROUND TIME UP: the round ends when one survivor is left');
+            }
+            if (alive <= 1 && this.totalSurvivors > 1) {
+                this.startLms();
+            }
+        } else if (this.matchPhase === P.LMS) {
+            if (!freeze) this.lmsTimer = Math.max(0, this.lmsTimer - 1);
+            this.checkEscalation(MatchConfig.lmsTicks - this.lmsTimer, MatchConfig.lmsTicks);
+            if (this.lmsTimer <= 0) this.openRing();
+        } else if (this.matchPhase === P.RING) {
+            if (!freeze) this.ringTimer = Math.max(0, this.ringTimer - 1);
+        }
+
+        // ---- Escape ring: touching the ring auto-fills the charge in 1s ----
+        if (this.escapeActive) {
+            const R = MatchConfig.escapeRadius;
+            for (let i = 0; i < this.players.length; i++) {
+                const p = this.players[i];
+                if (p.health <= 0 || p.escaped) continue;
+                const d = Math.hypot(p.mesh.position.x - this.escapeX, p.mesh.position.z - this.escapeZ);
+                if (d <= R) {
+                    this.escapeProgress[i] = Math.min(MatchConfig.escapeInteractTicks, (this.escapeProgress[i] || 0) + 1);
+                    if (this.frameCount % 30 === 0) this.emitNoise(p.mesh.position.x, p.mesh.position.z, 30);
+                    if (this.escapeProgress[i] >= MatchConfig.escapeInteractTicks) {
+                        p.escaped = true;
+                        p.mesh.visible = false;
+                        if (p.cheeseMesh) p.cheeseMesh.visible = false;
+                        if (p.boomMesh) p.boomMesh.visible = false;
+                        if (p.solFlameMesh) p.solFlameMesh.visible = false;
+                        this.ui.showToast(`${p.characterName} escaped!`);
+                    }
+                } else if (this.escapeProgress[i] > 0) {
+                    this.escapeProgress[i] = Math.max(0, this.escapeProgress[i] - 0.5);
+                }
+            }
+        }
+
+        // ---- End conditions ----
+        const escapedCount = this.players.filter(p => p.escaped).length;
+        const remaining = this.players.filter(p => p.health > 0 && !p.escaped).length;
+        if (remaining === 0) {
+            if (escapedCount === 0) this.endGame('KILLER WINS', 'All survivors eliminated');
+            else if (escapedCount === 1) this.endGame('SURVIVOR ESCAPES', 'The ring was reached!');
+            else this.endGame('SURVIVORS ESCAPED', 'The ring was reached!');
+            return;
+        }
+        if (this.matchPhase === P.RING && this.ringTimer <= 0) {
+            this.endGame('KILLER WINS', 'The ring timer ran out');
+            return;
+        }
+
+        // ---- HUD ----
+        let label, secs;
+        const rush = !!(this.killer && this.killer.isRushing);
+        if (this.matchPhase === P.PREP) { label = 'PREPARE'; secs = this.prepTimer / 60; }
+        else if (this.matchPhase === P.LMS) { label = 'LAST MAN STANDING'; secs = this.lmsTimer / 60; }
+        else if (this.matchPhase === P.RING) { label = 'RING'; secs = this.ringTimer / 60; }
+        else { label = 'ROUND'; secs = this.matchTimer / 60; }
+        this.ui.updateHUD(label, secs, rush);
+        if (this.ui.updateMatchHud) this.ui.updateMatchHud(this);
+
+        // Escape visuals follow the ring object.
+        if (this.ring) this.ring.update(this.escapeFillFraction());
+        if (this.ring && this.arrow) {
+            let guide = this.myEntity && this.myEntity.health > 0 && !this.myEntity.escaped ? this.myEntity : null;
+            if (!guide) guide = this.players.find(p => p.health > 0 && !p.escaped);
+            if (guide) this.arrow.update(guide.mesh.position, this.ring.mesh.position);
         }
     }
 
@@ -1117,21 +1472,25 @@ export class GameManager {
         const now = performance.now();
         let dt = this.lastLoopTime ? now - this.lastLoopTime : TICK_MS;
         this.lastLoopTime = now;
-        if (dt > 250) dt = 250; // tab was hidden / long stall: don't try to catch up
+        // A visible tab can still have its rAF throttled (e.g. once per second
+        // when the window is occluded). Catch the whole backlog up instead of
+        // dropping time: the simulation must always match the wall clock.
+        if (dt > 5000) dt = 5000;
 
         // Fixed-step simulation: run however many 60Hz ticks the wall clock owes us.
         this.tickAcc += dt;
         let ticks = 0;
-        while (this.tickAcc >= TICK_MS && ticks < 4) {
+        while (this.tickAcc >= TICK_MS && ticks < 240) {
             this.tick();
             this.tickAcc -= TICK_MS;
             ticks++;
         }
-        if (this.tickAcc >= TICK_MS) this.tickAcc = 0;
+        // Keep at most one owed tick so a hitch is caught up smoothly instead of dropped.
+        if (this.tickAcc > TICK_MS) this.tickAcc = TICK_MS;
 
         // Render pacing: locked to 60fps by default (the dev FPS bypass raises it).
         const renderCap = this.dev.renderFps || 60;
-        this.renderAcc = Math.min(this.renderAcc + renderCap * dt / 1000, 10);
+        this.renderAcc = Math.min(this.renderAcc + renderCap * dt / 1000, 2);
         let renders = Math.floor(this.renderAcc);
         this.renderAcc -= renders;
         if (!renders) return;
@@ -1222,7 +1581,7 @@ export class GameManager {
                 if (p.remote && p.netId) this.applyRemoteInput(p.controls, p.netId);
                 else if (p.controlId) this.readLocalInput(p.controls, p.controlId);
 
-                if (this.dev.survivorAI && p.controlId !== 'p1') this.updateSurvivorAI(p);
+                if (this.dev.survivorAI && !p.remote) this.updateSurvivorAI(p);
 
                 p.update(this.mapManager.obstacles, this.killers, this, this.players);
             });
@@ -1231,6 +1590,10 @@ export class GameManager {
                 if (!k.isAI) {
                     if (k.remote && k.netId) this.applyRemoteInput(k.controls, k.netId);
                     else if (k.controlId) this.readLocalInput(k.controls, k.controlId);
+                    if (this.matchPhase === 'PREP') {
+                        k.controls.up = k.controls.down = k.controls.left = k.controls.right = false;
+                        k.controls.m1 = k.controls.ability1 = k.controls.ability2 = false;
+                    }
                 }
                 k.update(killerObstacles, killerAlive, this);
             });
@@ -1253,10 +1616,11 @@ export class GameManager {
 
                             if (hit) {
                                 p.takeDamage(h.damage, h.owner);
+                                this.onSurvivorHit(p);
                                 if (h.data && h.data.applyBleed) p.bleedTimer = h.data.bleedDuration || 180;
                                 if (h.type === 'gods_trickery') p.invertedControlsTimer = h.data.invertDuration || 180;
 
-                                if (h.type.includes('killer_m1')) {
+                                if (h.type.includes('killer_m1') || h.type === 'starved_m1') {
                                     p.hitSpeedBoost = 45;
                                     this.audio.playSfx(h.owner.type, h.owner.config.m1.hitSfx || 'm1_hit');
                                 }
@@ -1289,8 +1653,7 @@ export class GameManager {
                                 if (_kb.lengthSq() === 0) _kb.set(0, 0, 1);
                                 _kb.normalize();
                                 const knockbackForce = h.owner.config.abilities?.punch?.knockback || 15;
-                                k.mesh.position.x += _kb.x * knockbackForce;
-                                k.mesh.position.z += _kb.z * knockbackForce;
+                                k.applyKnockback(_kb.x, _kb.z, knockbackForce);
                                 h.hasHit.add(k);
                             }
                         }
@@ -1316,74 +1679,8 @@ export class GameManager {
                 if (!h.update(this)) this.activeHitboxes.splice(i, 1);
             }
 
-            let alivePlayers = this.players.filter(p => p.health > 0 && !p.escaped);
-            let isRushing = this.killer ? this.killer.isRushing : false;
-
-            if (this.phase === 'ROUND') {
-                if (alivePlayers.length === 1 && this.totalSurvivors > 1) {
-                    this.phase = 'LMS';
-                    this.playLmsMusic(alivePlayers[0]);
-                }
-                if (!isRushing && !this.dev.freezeTimers) this.gameTimer--;
-                this.ui.updateHUD('ROUND', this.gameTimer / 60, isRushing);
-                if (this.gameTimer <= 0) {
-                    if (alivePlayers.length === 1) {
-                        this.phase = 'LMS';
-                        this.playLmsMusic(alivePlayers[0]);
-                    } else {
-                        this.phase = 'RING';
-                        const rSpawn = this.findSafeSpawn(this.mapManager.obstacles, -80, 80);
-                        this.spawnRingAt(rSpawn.x, rSpawn.z);
-                    }
-                }
-            }
-            else if (this.phase === 'LMS') {
-                if (!isRushing && !this.dev.freezeTimers) this.lmsTimer--;
-                this.ui.updateHUD('LAST MAN STANDING', this.lmsTimer / 60, isRushing);
-                if (this.lmsTimer <= 0) {
-                    this.phase = 'RING';
-                    const rSpawn = this.findSafeSpawn(this.mapManager.obstacles, -80, 80);
-                    this.spawnRingAt(rSpawn.x, rSpawn.z);
-                }
-            }
-            else if (this.phase === 'RING') {
-                if (!this.dev.freezeTimers) this.ringTimer--;
-                if (this.ring) this.ring.update();
-                this.ui.updateHUD('ESCAPE!', this.ringTimer / 60, false);
-
-                if (this.ring && this.arrow) {
-                    const guide = alivePlayers[0];
-                    if (guide) this.arrow.update(guide.mesh.position, this.ring.mesh.position);
-                }
-
-                const escapedBefore = this.players.filter(p => p.escaped).length;
-                if (this.ring) {
-                    for (let p of alivePlayers) {
-                        let dist = Math.hypot(p.mesh.position.x - this.ring.mesh.position.x, p.mesh.position.z - this.ring.mesh.position.z);
-                        if (dist < 6 + p.size) {
-                            p.escaped = true;
-                            p.mesh.visible = false;
-                        }
-                    }
-                }
-                const escapedAfter = this.players.filter(p => p.escaped).length;
-
-                const stillIn = alivePlayers.filter(p => !p.escaped);
-                if (stillIn.length === 0) {
-                    if (escapedAfter > escapedBefore) {
-                        this.endGame(escapedAfter === 1 ? 'SURVIVOR ESCAPES' : 'SURVIVORS ESCAPED', 'The ring was reached!');
-                    } else {
-                        this.endGame('KILLER WINS', escapedAfter === 0 ? 'All survivors eliminated' : 'Not everyone made it out');
-                    }
-                    return;
-                }
-                if (this.ringTimer <= 0) {
-                    this.endGame('KILLER WINS', 'The ring timer ran out');
-                    return;
-                }
-            }
-
-            if (alivePlayers.length === 0 && this.phase !== 'GAME_OVER') this.endGame('KILLER WINS', 'All survivors eliminated');
+            this.tickMatch();
+            if (this.state !== 'PLAYING') return;
 
             this.viewports.update();
 
@@ -1402,11 +1699,11 @@ export class GameManager {
             if (p.highlightTimer > 0) fl |= FL_HL;
             if (p.rootTimer > 0) fl |= FL_ROOT;
             if (p.invertedControlsTimer > 0) fl |= FL_INV;
-            if (p.sonicShieldTimer > 0) fl |= FL_SHIELD;
+            if (p.sonicBoomTimer > 0) fl |= FL_BOOM;
             if (p.creamDashTimer > 0) fl |= FL_DASH;
             if (p.characterName === 'Gaster' && p.gasterTpState === 'windup') fl |= FL_GASTER;
             if (p.isBlocking) fl |= FL_BLOCK;
-            if (p.solFlameTimer > 0) fl |= FL_FLAME;
+            if (p.solFlameState === 'active') fl |= FL_SOLF;
 
             const entry = {
                 x: +p.mesh.position.x.toFixed(2),
@@ -1419,6 +1716,15 @@ export class GameManager {
                 a2: p.ability2Cooldown,
                 fl
             };
+            if (p.characterName === 'Blaze' && p.solFlameState === 'active') {
+                entry.sf = [
+                    +p.mesh.position.x.toFixed(2),
+                    +p.mesh.position.z.toFixed(2),
+                    +p.solFlameDir.x.toFixed(3),
+                    +p.solFlameDir.z.toFixed(3),
+                    +p.solFlameDist.toFixed(2)
+                ];
+            }
             if (p.characterName === 'Cream' && p.cheeseMesh) {
                 entry.cx = +p.cheeseMesh.position.x.toFixed(2);
                 entry.cz = +p.cheeseMesh.position.z.toFixed(2);
@@ -1441,10 +1747,13 @@ export class GameManager {
         const snap = {
             t: 'snap',
             tk: this.frameCount,
-            ph: this.phase,
-            gt: this.gameTimer,
+            ph: this.matchPhase,
+            gt: this.matchTimer,
+            pt: this.prepTimer,
             lt: this.lmsTimer,
             rt: this.ringTimer,
+            es: this.escapeProgress.map(v => Math.round(v || 0)),
+            ea: this.escapeActive ? 1 : 0,
             mt: this.audio.currentTrack || '',
             ps,
             k: k ? {
@@ -1471,6 +1780,13 @@ export class GameManager {
         }
         if (this.mapManager.gates.length) {
             snap.gs = this.mapManager.gates.map(g => [+g.mesh.position.x.toFixed(2), +g.mesh.position.z.toFixed(2)]);
+        }
+        if (this.mapManager.securityDoors.length) {
+            snap.sd = this.mapManager.securityDoors.map(d => [
+                DOOR_STATES.indexOf(d.state),
+                d.timer,
+                +d.obs.mesh.position.y.toFixed(2)
+            ]);
         }
 
         this.netEvents = [];
@@ -1502,10 +1818,16 @@ export class GameManager {
     clientTick() {
         this.pollGamepads();
 
-        // Send local input every tick (60Hz): ability presses are edge-triggered,
-        // so a downsampled input stream could drop a whole tap between frames.
+        // Send local input when it changes, plus a 10Hz heartbeat. Ability
+        // presses are edge-triggered: the tick the bit goes down and the tick
+        // it comes up are both "changed", so a quick tap is never dropped.
         if (this.net && this.net.connected) {
-            this.net.sendInput(this.buildInputMask());
+            const mask = this.buildInputMask();
+            this._clientInputTick = (this._clientInputTick || 0) + 1;
+            if (mask !== this._lastSentMask || this._clientInputTick % 6 === 0) {
+                this._lastSentMask = mask;
+                this.net.sendInput(mask);
+            }
         }
 
         // Watchdog: no snapshots for 5s means the host vanished.
@@ -1531,7 +1853,8 @@ export class GameManager {
             if (!w.update(null, null) || w.destroyed) this.fireWalls.splice(i, 1);
         }
 
-        if (this.ring) this.ring.update();
+        if (this.ring) this.ring.update(this.escapeFillFraction());
+        if (this.ui.updateMatchHud) this.ui.updateMatchHud(this);
         if (this.ring && this.arrow) {
             const guide = this.myEntity && this.myEntity.health > 0 && !this.myEntity.escaped
                 ? this.myEntity
@@ -1549,12 +1872,28 @@ export class GameManager {
         this.snapPrevTime = this.snapCurTime || this.lastSnapTime;
         this.snapCurTime = this.lastSnapTime;
 
-        // Phase / HUD / music straight from the host.
-        const phaseLabel = snap.ph === 'ROUND' ? 'ROUND' : snap.ph === 'LMS' ? 'LAST MAN STANDING' : snap.ph === 'RING' ? 'ESCAPE!' : '';
-        if (phaseLabel) {
-            const seconds = snap.ph === 'ROUND' ? snap.gt / 60 : snap.ph === 'LMS' ? snap.lt / 60 : snap.rt / 60;
-            this.ui.updateHUD(phaseLabel, seconds, !!snap.k?.ru);
+        // Match phase and HUD straight from the host.
+        const phaseLabelMap = {
+            PREP: 'PREPARE', ROUND: 'ROUND', LMS: 'LAST MAN STANDING', RING: 'RING'
+        };
+        if (snap.ph && phaseLabelMap[snap.ph]) {
+            this.matchPhase = snap.ph;
+            this.phase = snap.ph;
+            const seconds = snap.ph === 'PREP' ? (snap.pt || 0) / 60
+                : snap.ph === 'LMS' ? (snap.lt || 0) / 60
+                : snap.ph === 'RING' ? (snap.rt || 0) / 60
+                : (snap.gt || 0) / 60;
+            this.ui.updateHUD(phaseLabelMap[snap.ph], seconds, !!snap.k?.ru);
         }
+        if (snap.gt !== undefined) this.matchTimer = snap.gt;
+        if (snap.pt !== undefined) this.prepTimer = snap.pt;
+        if (snap.lt !== undefined) this.lmsTimer = snap.lt;
+        if (snap.rt !== undefined) this.ringTimer = snap.rt;
+        if (snap.es) this.escapeProgress = snap.es;
+        if (snap.ea !== undefined) this.escapeActive = !!snap.ea;
+        this.escapeX = snap.rg ? snap.rg[0] : 0;
+        this.escapeZ = snap.rg ? snap.rg[1] : 0;
+        if (this.ui.updateMatchHud) this.ui.updateMatchHud(this);
         if (snap.mt && this.audio.currentTrack !== snap.mt) this.audio.playMusic(snap.mt);
 
         this.processNetEvents(snap.ev);
@@ -1601,6 +1940,23 @@ export class GameManager {
                 g.mesh.position.z = mz;
                 g.x += dx;
                 g.z += dz;
+            }
+        }
+        // Security shutters follow the host: state, timer and travel height.
+        if (snap.sd) {
+            const doors = this.mapManager.securityDoors;
+            for (let i = 0; i < doors.length && i < snap.sd.length; i++) {
+                const [stateIdx, timer, y] = snap.sd[i];
+                const door = doors[i];
+                door.state = DOOR_STATES[stateIdx] || door.state;
+                door.timer = timer;
+                door.obs.mesh.position.y = y;
+                door.obs.sunk = door.state === 'open';
+                const warn = door.state === 'warn' || door.state === 'closing';
+                door.obs.mesh.material.emissive.setHex(warn ? 0xcc1111 : 0x000000);
+                door.light.material.emissive.setHex(warn || door.state === 'closed'
+                    ? ((timer >> 3) & 1 ? 0xcc1111 : 0x220000)
+                    : 0x000000);
             }
         }
 
@@ -1654,13 +2010,20 @@ export class GameManager {
                 p.cheeseMesh.position.z = b.cz;
                 if (p.cheeseHealRing) p.cheeseHealRing.visible = !!b.cr;
             }
-            if (p.flameAura) p.flameAura.visible = visible && !!(b.fl & FL_FLAME);
-            if (p.flameAura && (b.fl & FL_FLAME)) p.flameAura.position.copy(p.mesh.position);
             if (p.blockMesh) p.blockMesh.visible = !!(b.fl & FL_BLOCK);
+            if (p.solFlameMesh) {
+                if (b.sf) {
+                    p.setSolFlameVisual(b.sf[0], b.sf[1], b.sf[2], b.sf[3], b.sf[4],
+                        p.config.abilities.SolFlame.hitRadius);
+                } else if (p.solFlameMesh.visible) {
+                    p.setSolFlameVisual(null);
+                }
+            }
 
             let want = 0x000000;
             if (b.fl & FL_HL) want = 0xff0000;
-            else if (b.fl & FL_SHIELD) want = 0x2288ff;
+            else if (b.fl & FL_BOOM) want = 0x2288ff;
+            else if (b.fl & FL_SOLF) want = 0xff6a00;
             else if (b.fl & FL_DASH) want = 0x00aaff;
             else if (b.fl & FL_GASTER) want = 0xaa00ff;
             else if (b.fl & FL_INV) want = 0xff00ff;
@@ -1705,7 +2068,8 @@ export class GameManager {
                 }
                 case 'pj': {
                     const proj = new Projectile(this.engine.scene, ev.x, ev.z, ev.dx, ev.dz, null, {
-                        side: ev.sd, stun: ev.st, root: ev.rt, damage: ev.dm, speed: ev.sp, color: ev.co, visual: true
+                        side: ev.sd, stun: ev.st, root: ev.rt, damage: ev.dm, speed: ev.sp, color: ev.co,
+                        knockback: ev.kb, slow: ev.sl, slowMult: ev.sm, burstRadius: ev.br, maxAge: ev.ma || undefined, scale: ev.sc, visual: true
                     });
                     this.projectiles.push(proj);
                     break;

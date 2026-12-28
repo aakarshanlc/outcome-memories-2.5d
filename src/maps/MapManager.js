@@ -13,6 +13,94 @@ const padMat = new THREE.MeshStandardMaterial({ color: 0x8a8a8a, emissive: 0x2a2
 
 const SUNK_Y = -5;   // mesh center when flushed into the floor (top at y=0)
 const RAISED_Y = 5;  // mesh center when fully blocking (top at y=10)
+const lightGeo = new THREE.BoxGeometry(2, 1, 2);
+
+// ---- Viscous liquid shader for the orange danger zones ----
+// Slow, heavy domain-warped noise reads as thick goo: deep amber folds, glossy
+// sheen, fat bubbles that swell and pop, and a raised rim around the pool.
+const LIQUID_VERT = `
+varying vec2 vUv;
+void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+const LIQUID_FRAG = `
+uniform float uTime;
+uniform float uState;   // 0 recovery (calm), 1 warn (telegraph), 2 active
+uniform float uFlash;   // 0..1 telegraph pulse / active throb
+uniform vec2 uSize;     // world size / blob scale
+varying vec2 vUv;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; i++) {
+        v += a * vnoise(p);
+        p = p * 2.03 + vec2(11.7, 5.3);
+        a *= 0.5;
+    }
+    return v;
+}
+
+void main() {
+    float flow = mix(1.0, 1.8, clamp(uState, 0.0, 2.0) * 0.5);
+    float t = uTime * flow;
+    vec2 p = vUv * uSize;
+
+    // Heavy domain warp: thick folds creep slowly instead of rippling fast.
+    vec2 q = vec2(fbm(p + vec2(0.0, t * 0.10)), fbm(p + vec2(5.2, 1.3) - t * 0.08));
+    vec2 r = vec2(fbm(p + 2.6 * q + vec2(1.7, 9.2) + t * 0.12),
+                  fbm(p + 2.6 * q + vec2(8.3, 2.8) - t * 0.10));
+    float f = fbm(p * 1.15 + 2.2 * r + vec2(0.0, t * 0.05));
+
+    float depth = smoothstep(0.22, 0.82, f);
+    float thick = smoothstep(0.55, 0.90, f + 0.25 * r.x);
+    float sheen = smoothstep(0.68, 0.92, fbm((p + 1.5 * r) * 1.9 + vec2(t * 0.06, 0.0)));
+
+    // Fat bubbles that swell and pop slowly.
+    float bp = fbm(p * 2.4 + vec2(0.0, -t * 0.22) + 0.4 * q);
+    float bubble = smoothstep(0.80, 0.87, bp) * (1.0 - smoothstep(0.90, 0.96, bp));
+
+    // Pool edge: a thick raised rim that catches the light.
+    float edge = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
+    float rim = smoothstep(0.0, 0.10, edge);
+    float rimLight = (1.0 - smoothstep(0.0, 0.10, edge)) * 0.6;
+
+    vec3 deep  = vec3(0.11, 0.028, 0.0);
+    vec3 amber = vec3(0.86, 0.30, 0.03);
+    vec3 hot   = vec3(1.0, 0.66, 0.20);
+    vec3 pale  = vec3(1.0, 0.88, 0.62);
+
+    float energy = 1.0 + uFlash * 0.6 + (uState > 1.5 ? 0.25 : 0.0);
+    vec3 col = mix(deep, amber, depth * energy);
+    col = mix(col, hot, thick * 0.75 * energy);
+    col = mix(col, pale, sheen * 0.55 + rimLight * 0.35);
+    col = mix(col, vec3(1.0, 0.82, 0.45), bubble * 0.8);
+
+    // Active hazard burns redder; recovery is calm and dim.
+    if (uState > 1.5) col = mix(col, vec3(1.0, 0.22, 0.05), 0.35);
+    if (uState < 0.5) col *= 0.72;
+
+    float alpha = mix(0.55, 0.94, rim) * (0.82 + 0.15 * sheen + uFlash * 0.15);
+    gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+}
+`;
 
 export class MapManager {
     constructor(scene) {
@@ -20,6 +108,10 @@ export class MapManager {
         this.obstacles = [];
         this.jumpPads = [];
         this.crushers = [];
+        this.securityDoors = [];
+        this.hazards = [];
+        this.hazardSpeed = 1;
+        this._hzAcc = 0;
         this.config = null;
         this.mazeTimer = 0;
         this.navDirty = true;
@@ -35,6 +127,16 @@ export class MapManager {
     loadMap(mapName) {
         this.obstacles.forEach(obs => this.scene.remove(obs.mesh));
         this.jumpPads.forEach(pad => this.scene.remove(pad.mesh));
+        this.hazards.forEach(h => {
+            this.scene.remove(h.mesh);
+            h.mesh.geometry.dispose();
+            h.mesh.material.dispose();
+        });
+        if (this.floor) { this.scene.remove(this.floor); this.floor.geometry.dispose(); this.floor.material.dispose(); this.floor = null; }
+        this.securityDoors.forEach(door => {
+            this.scene.remove(door.light);
+            door.light.material.dispose();
+        });
         for (const m of this.mergedWalls) {
             this.scene.remove(m);
             m.geometry.dispose();
@@ -44,6 +146,10 @@ export class MapManager {
         this.obstacles = [];
         this.jumpPads = [];
         this.crushers = [];
+        this.securityDoors = [];
+        this.hazards = [];
+        this.hazardSpeed = 1;
+        this._hzAcc = 0;
         this.navDirty = true;
 
         this.config = MapVariables[mapName] || MapVariables['Open Field'];
@@ -70,6 +176,10 @@ export class MapManager {
             this.addWall(-9, -9, 18, 18);
             this.addWall(-42, 0, 8, 8);
             this.addWall(34, 0, 8, 8);
+            // Two periodic danger zones cut the north and south lanes: the fast
+            // direct path is risky, the long way around cover is safe.
+            this.addHazard(-16, -52, 32, 10);
+            this.addHazard(-16, 42, 32, 10);
         }
         else if (mapName === 'Box Arena') {
             // Symmetric arena: big central block, four corner blocks, four gates.
@@ -82,6 +192,11 @@ export class MapManager {
             this.addWall(-11, 66, 22, 6);
             this.addWall(-72, -11, 6, 22);
             this.addWall(66, -11, 6, 22);
+            // Free-standing pillars break line of sight in the open lanes.
+            this.addWall(-34, -34, 8, 8);
+            this.addWall(26, -34, 8, 8);
+            this.addWall(-34, 26, 8, 8);
+            this.addWall(26, 26, 8, 8);
         }
         else if (mapName === 'Maze Mania') {
             this.generateMaze();
@@ -91,6 +206,9 @@ export class MapManager {
             this.addWall(-84, -55, 14, 34);
             this.addWall(70, 21, 14, 34);
             this.spawnCrushers();
+        }
+        else if (mapName === 'Redline Facility') {
+            this.buildRedlineFacility();
         }
 
         if (this.config.jumpPadCount > 0) {
@@ -115,7 +233,7 @@ export class MapManager {
     buildStaticWalls() {
         const groups = new Map();
         for (const obs of this.obstacles) {
-            if (obs.isCrusher || obs.slide || !obs.mesh) continue;
+            if (obs.isCrusher || obs.isDoor || obs.slide || !obs.mesh) continue;
             const color = obs.mesh.material.color.getHex();
             let list = groups.get(color);
             if (!list) { list = []; groups.set(color, list); }
@@ -180,12 +298,18 @@ export class MapManager {
             this.obstacles.push(obs);
 
             const sunkTicks = Math.max(30, cfg.period - cfg.riseTicks - cfg.raisedTicks - cfg.warnTicks - cfg.sinkTicks);
+            // Alternating sequence: even crushers (left/centre/right top row) rise
+            // first, then odd ones half a period later. Small offsets inside each
+            // group make a moving wall of danger instead of one simultaneous slam.
+            const group = i % 2;
+            const inGroup = Math.floor(i / 2);
+            const offset = group * Math.floor(sunkTicks * 0.5) + inGroup * 14;
             this.crushers.push({
                 obs,
                 state: 'sunk',
-                // Stagger the cycle so the hall never slams all at once.
-                timer: sunkTicks - Math.floor(i * sunkTicks / spots.length),
-                sunkTicks
+                timer: Math.max(30, sunkTicks - offset),
+                sunkTicks,
+                group
             });
         }
         this.navDirty = true;
@@ -239,7 +363,9 @@ export class MapManager {
                 if (c.timer <= 0) {
                     mesh.position.y = SUNK_Y;
                     c.state = 'sunk';
-                    c.timer = c.sunkTicks;
+                    // Small random variation so the safe window never becomes a
+                    // fixed memorised pattern.
+                    c.timer = Math.max(40, c.sunkTicks + Math.floor(Math.random() * 36) - 18);
                     c.obs.sunk = true;
                     this.navDirty = true;
                 }
@@ -343,16 +469,257 @@ export class MapManager {
             obs.slide = {
                 axis: vertical ? 'x' : 'z',
                 center: vertical ? obs.x + obs.w / 2 : obs.z + obs.d / 2,
-                amp: cellSize / 2,
-                speed: Math.PI / 180,
-                phase: Math.random() * Math.PI * 2
+                // Travel is measured from the doorway (offset 0 = closed). Open
+                // slides the gate one full cell sideways, flush against the next
+                // wall line, so the doorway is completely clear.
+                amp: cellSize - thickness,
+                // Gates hold open, travel shut, hold closed, then travel open:
+                // predictable windows that both teams can plan around.
+                state: 'open',
+                timer: 120 + Math.floor(Math.random() * 180),
+                openTicks: 180,
+                closedTicks: 150,
+                travelTicks: 60,
+                jitter: 60,
+                offset: -(cellSize - thickness)
             };
             obs.mesh.material.color.setHex(0x7d838c); // plain steel door, not a hazard colour
         }
     }
 
+    // ---- Reusable timed hazard (danger zone) ----
+    // States: recovery (safe) -> warn (flashing telegraph) -> active (effect)
+    // -> recovery. Survivors inside an active zone are slowed and make noise;
+    // the killer is unaffected, so zones are navigation decisions, not damage.
+    addHazard(x, z, w, d) {
+        const hz = this.config.hazard || {};
+        const geo = new THREE.BoxGeometry(w, 0.3, d);
+        const mat = new THREE.ShaderMaterial({
+            uniforms: {
+                uTime: { value: Math.random() * 20 },
+                uState: { value: 0 },
+                uFlash: { value: 0 },
+                uSize: { value: new THREE.Vector2(w / 12, d / 12) }
+            },
+            vertexShader: LIQUID_VERT,
+            fragmentShader: LIQUID_FRAG,
+            transparent: true,
+            depthWrite: false,
+            side: THREE.DoubleSide
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(x + w / 2, 0.2, z + d / 2);
+        this.scene.add(mesh);
+        this.hazards.push({
+            x, z, w, d, mesh, mat,
+            state: 'recovery',
+            timer: 90 + Math.floor(Math.random() * 180),
+            warnTicks: hz.warnTicks || 90,
+            activeTicks: hz.activeTicks || 90,
+            recoveryTicks: hz.recoveryTicks || 180,
+            slow: hz.slow || 0.7
+        });
+    }
+
+    updateHazards(players, audio) {
+        if (this.hazards.length === 0) return;
+        for (const h of this.hazards) {
+            h.timer--;
+            const u = h.mat.uniforms;
+            // Liquid flow speed only: the accumulator in update() already runs
+            // this function hazardSpeed times per tick, so scaling here too
+            // was double-applying the escalation boost.
+            u.uTime.value += 0.016;
+            if (h.state === 'recovery') {
+                u.uState.value = 0;
+                u.uFlash.value = 0;
+                if (h.timer <= 0) { h.state = 'warn'; h.timer = h.warnTicks; }
+            } else if (h.state === 'warn') {
+                u.uState.value = 1;
+                u.uFlash.value = ((h.timer >> 3) & 1) ? 1 : 0;
+                if (h.timer <= 0) {
+                    h.state = 'active';
+                    h.timer = h.activeTicks;
+                    u.uState.value = 2;
+                    u.uFlash.value = 0.2;
+                    if (audio && this.config.sfx?.zap) {
+                        const near = players?.some(p => p.health > 0 &&
+                            Math.hypot(p.mesh.position.x - (h.x + h.w / 2), p.mesh.position.z - (h.z + h.d / 2)) < 70);
+                        if (near) audio.playSfx('Map', this.config.sfx.zap);
+                    }
+                }
+            } else {
+                u.uState.value = 2;
+                u.uFlash.value = 0.18 + 0.18 * ((h.timer >> 2) & 1);
+                if (h.timer <= 0) {
+                    h.state = 'recovery';
+                    h.timer = h.recoveryTicks + Math.floor(Math.random() * 60);
+                }
+            }
+            if (h.state === 'active' && players) {
+                for (const p of players) {
+                    if (p.health <= 0 || p.escaped) continue;
+                    if (checkCircleBoxCollision(p.mesh.position.x, p.mesh.position.z, p.size, h.x, h.z, h.w, h.d)) {
+                        p.hazardSlowFrames = 2;
+                        p.hazardSlowMult = h.slow;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Redline Facility: security lockdown ----
+    // A ring of shutters around the central security room plus two on the main
+    // corridors. Every shutter warns, drops, holds, then rises on its own
+    // staggered timer, so routes keep changing without ever sealing a player in.
+
+    buildRedlineFacility() {
+        // Central security room, with openings north, south and east.
+        this.addWall(-22, -22, 14, 4);
+        this.addWall(8, -22, 14, 4);
+        this.addWall(-22, 18, 14, 4);
+        this.addWall(8, 18, 14, 4);
+        this.addWall(-22, -22, 4, 44);
+        this.addWall(18, -22, 4, 14);
+        this.addWall(18, 8, 4, 14);
+
+        // Main north corridor (one shutter, one open gap) and south corridor.
+        this.addWall(-88, -62, 54, 4);
+        this.addWall(-10, -62, 50, 4);
+        this.addWall(60, -62, 28, 4);
+        this.addWall(-88, 56, 28, 4);
+        this.addWall(-44, 56, 54, 4);
+        this.addWall(34, 56, 54, 4);
+
+        // Flanking machine blocks: cover and smaller open rooms.
+        this.addWall(-88, -34, 14, 14);
+        this.addWall(74, -34, 14, 14);
+        this.addWall(-88, 20, 14, 14);
+        this.addWall(74, 20, 14, 14);
+
+        this.addSecurityDoor(-8, -22, 16, 4);
+        this.addSecurityDoor(-8, 18, 16, 4);
+        this.addSecurityDoor(18, -8, 4, 16);
+        this.addSecurityDoor(-34, -62, 24, 4);
+        this.addSecurityDoor(10, 56, 24, 4);
+    }
+
+    addSecurityDoor(x, z, w, d) {
+        const cfg = this.config.securityDoors;
+        const mat = new THREE.MeshStandardMaterial({ color: 0x4a4a4a, emissive: 0x000000 });
+        const mesh = new THREE.Mesh(wallGeo, mat);
+        mesh.scale.set(w, 10, d);
+        // Shutters start open: sunk flush with the floor.
+        mesh.position.set(x + w / 2, SUNK_Y, z + d / 2);
+        mesh.castShadow = false;
+        mesh.receiveShadow = true;
+        this.scene.add(mesh);
+
+        const lightMat = new THREE.MeshStandardMaterial({ color: 0x2a0a0a, emissive: 0x000000 });
+        const light = new THREE.Mesh(lightGeo, lightMat);
+        light.position.set(x + w / 2, 11.5, z + d / 2);
+        this.scene.add(light);
+
+        const obs = {
+            x, z, w, d, mesh,
+            isBorder: false, isMaze: false,
+            isDoor: true, sunk: true
+        };
+        this.obstacles.push(obs);
+
+        const i = this.securityDoors.length;
+        const cycle = cfg.openTicks + cfg.closedTicks + cfg.transitionTicks * 2;
+        this.securityDoors.push({
+            obs, light,
+            state: 'open',
+            // Spread the phases across a whole cycle so the shutters never all
+            // drop at once.
+            timer: cfg.openTicks + Math.round(i * cycle / 5),
+            warned: false
+        });
+        this.navDirty = true;
+    }
+
+    updateSecurityDoors(players, audio) {
+        const cfg = this.config.securityDoors;
+        if (!cfg || this.securityDoors.length === 0) return;
+
+        for (const door of this.securityDoors) {
+            door.timer--;
+            const mesh = door.obs.mesh;
+            const mat = mesh.material;
+            const lightMat = door.light.material;
+
+            if (door.state === 'open') {
+                if (door.timer <= 0) {
+                    door.state = 'warn';
+                    door.timer = cfg.warnTicks;
+                    door.warned = false;
+                }
+            }
+            else if (door.state === 'warn') {
+                // Flash red before the shutter drops.
+                lightMat.emissive.setHex((door.timer >> 3) & 1 ? 0xcc1111 : 0x220000);
+                if (!door.warned) {
+                    door.warned = true;
+                    if (audio && this.config.sfx?.doorWarn) {
+                        const cx = door.obs.x + door.obs.w / 2;
+                        const cz = door.obs.z + door.obs.d / 2;
+                        const near = players?.some(p => p.health > 0 &&
+                            Math.hypot(p.mesh.position.x - cx, p.mesh.position.z - cz) < 70);
+                        if (near) audio.playSfx('Map', this.config.sfx.doorWarn);
+                    }
+                }
+                if (door.timer <= 0) {
+                    door.state = 'closing';
+                    door.timer = cfg.transitionTicks;
+                }
+            }
+            else if (door.state === 'closing') {
+                const t = 1 - Math.max(0, door.timer) / cfg.transitionTicks;
+                mesh.position.y = SUNK_Y + (RAISED_Y - SUNK_Y) * t;
+                lightMat.emissive.setHex(0xcc1111);
+                if (door.timer <= 0) {
+                    mesh.position.y = RAISED_Y;
+                    door.obs.sunk = false;
+                    door.state = 'closed';
+                    door.timer = cfg.closedTicks;
+                    this.navDirty = true;
+                }
+            }
+            else if (door.state === 'closed') {
+                if (door.timer <= 0) {
+                    door.state = 'opening';
+                    door.timer = cfg.transitionTicks;
+                }
+            }
+            else if (door.state === 'opening') {
+                const t = 1 - Math.max(0, door.timer) / cfg.transitionTicks;
+                mesh.position.y = RAISED_Y + (SUNK_Y - RAISED_Y) * t;
+                lightMat.emissive.setHex(0x000000);
+                if (door.timer <= 0) {
+                    mesh.position.y = SUNK_Y;
+                    door.obs.sunk = true;
+                    door.state = 'open';
+                    door.timer = cfg.openTicks;
+                    this.navDirty = true;
+                }
+            }
+        }
+    }
+
     update(players, killers, audio) {
-        if (this.crushers.length > 0) this.updateCrushers(players, audio);
+        // Hazards speed up after the escalation point. Accumulate so 1.35 runs
+        // the hazard timers ~35% faster without changing any tick-based config.
+        this._hzAcc += this.hazardSpeed;
+        let steps = 0;
+        while (this._hzAcc >= 1 && steps < 3) {
+            this._hzAcc -= 1;
+            steps++;
+            if (this.crushers.length > 0) this.updateCrushers(players, audio);
+            if (this.securityDoors.length > 0) this.updateSecurityDoors(players, audio);
+            if (this.hazards.length > 0) this.updateHazards(players, audio);
+        }
 
         const gates = this.gates;
         if (gates.length === 0) return;
@@ -361,8 +728,25 @@ export class MapManager {
 
         for (let obs of gates) {
             const s = obs.slide;
-            const t = Math.sin(this.mazeTimer * s.speed + s.phase);
-            const pos = s.center + t * s.amp;
+            s.timer--;
+            let target = s.offset;
+            if (s.state === 'open') {
+                if (s.timer <= 0) { s.state = 'closing'; s.timer = s.travelTicks; }
+            } else if (s.state === 'closing') {
+                const t = 1 - Math.max(0, s.timer) / s.travelTicks;
+                const e = t * t * (3 - 2 * t);
+                target = -s.amp + s.amp * e;
+                if (s.timer <= 0) { s.state = 'closed'; target = 0; s.timer = s.closedTicks + Math.floor(Math.random() * s.jitter); }
+            } else if (s.state === 'closed') {
+                if (s.timer <= 0) { s.state = 'opening'; s.timer = s.travelTicks; }
+            } else if (s.state === 'opening') {
+                const t = 1 - Math.max(0, s.timer) / s.travelTicks;
+                const e = t * t * (3 - 2 * t);
+                target = -s.amp * e;
+                if (s.timer <= 0) { s.state = 'open'; target = -s.amp; s.timer = s.openTicks + Math.floor(Math.random() * s.jitter); }
+            }
+            s.offset = target;
+            const pos = s.center + target;
 
             let delta;
             if (s.axis === 'x') {
@@ -380,7 +764,9 @@ export class MapManager {
             // Note: never push killers - gates are killer-only doors, so the
             // killer's own collision list (killerObstacles) skips them entirely.
 
-            if (Math.abs(t) > 0.995) {
+            // A gate has reached a stop when it is fully open or fully shut.
+            const atStop = Math.abs(target) > s.amp - 0.5 || Math.abs(target) < 0.5;
+            if (atStop) {
                 if (!s.atExtreme) {
                     s.atExtreme = true;
                     if (audio && this.config.sfx?.blockSink) {
@@ -389,7 +775,7 @@ export class MapManager {
                         if (near) audio.playSfx('Map', this.config.sfx.blockSink);
                     }
                 }
-            } else if (Math.abs(t) < 0.9) {
+            } else {
                 s.atExtreme = false;
             }
         }
@@ -427,7 +813,7 @@ export class MapManager {
     }
 
     spawnJumpPads(count) {
-        const innerWalls = this.obstacles.filter(w => !w.isBorder && !w.isCrusher);
+        const innerWalls = this.obstacles.filter(w => !w.isBorder && !w.isCrusher && !w.isDoor);
         for (let i = 0; i < count; i++) {
             for (let attempt = 0; attempt < 60; attempt++) {
                 let px, pz;

@@ -115,10 +115,16 @@ export class DevPanel {
         this.addHeader('ACTIONS');
         this.addActionSelect('Game Actions', [
             { label: '+60s Round Timer', run: () => {
-                if (typeof gm.gameTimer === 'number') gm.gameTimer += 3600;
+                // Extend whichever timer is counting down (it is matchTimer,
+                // not gameTimer - that field never existed, so this did nothing).
+                if (gm.matchPhase === 'LMS') gm.lmsTimer += 3600;
+                else if (gm.matchPhase === 'RING') gm.ringTimer += 3600;
+                else if (gm.matchPhase === 'ROUND') gm.matchTimer += 3600;
             } },
             { label: 'Heal All Survivors', run: () => {
-                gm.players.forEach(p => { p.health = p.maxHealth; p.mesh.visible = true; });
+                // Escaped survivors stay hidden - re-showing them would put a
+                // finished character back on the field.
+                gm.players.forEach(p => { if (p.escaped) return; p.health = p.maxHealth; p.mesh.visible = true; });
             } },
             { label: 'Kill All Survivors', run: () => {
                 gm.players.forEach(p => { p.health = 0; p.mesh.visible = false; });

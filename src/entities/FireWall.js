@@ -68,7 +68,7 @@ export class FireWall {
             for (const k of killers) {
                 if (checkCircleBoxCollision(k.mesh.position.x, k.mesh.position.z, k.size, zx, zz, zw, zd)) {
                     k.slowFrames = 2;
-                    k.slowMult = cfg.speedDebuf;
+                    k.slowMult = cfg.speedDebuff;
                 }
             }
             for (const p of players) {

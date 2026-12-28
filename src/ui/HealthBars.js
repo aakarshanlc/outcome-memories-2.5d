@@ -12,28 +12,18 @@ export class HealthBars {
                 width: 64px;
                 height: 16px;
                 margin-left: -32px;
-                background: rgba(5, 5, 9, 0.8);
-                border: 1px solid rgba(255, 255, 255, 0.2);
-                border-radius: 5px;
+                background: #0b0b10;
+                border: 1px solid #33333c;
+                border-radius: 2px;
                 overflow: hidden;
                 z-index: 8000;
                 pointer-events: none;
-                box-shadow: 0 4px 14px rgba(0, 0, 0, 0.6), inset 0 0 10px rgba(0, 0, 0, 0.6);
-                backdrop-filter: blur(4px);
             }
             .hp-bar .hp-fill {
                 height: 100%;
                 width: 100%;
                 background: #4be08d;
-                box-shadow: 0 0 12px currentColor;
                 transition: width 0.12s linear, background 0.2s;
-            }
-            .hp-bar::after {
-                content: '';
-                position: absolute;
-                inset: 0;
-                background: linear-gradient(180deg, rgba(255, 255, 255, 0.14), transparent 55%);
-                pointer-events: none;
             }
             .hp-bar .hp-text {
                 position: absolute;

@@ -161,14 +161,37 @@ bindings on their own machine.
 - If the host leaves, the room closes; if a survivor disconnects they are
   counted as dead, if the killer disconnects the AI takes over.
 
+## Match flow
+
+- Round timer = `max(60s, survivors × 30s)`, fixed at match start.
+- With 2+ survivors: **Prepare** (3s, no combat) → **Round** → **Last Man
+  Standing** (50s) → **Ring** (10s).
+- **Last Man Standing** starts only when one survivor is left. When the round
+  timer reaches 0 with two or more survivors alive, the round keeps going
+  until only one is left.
+- With 1 survivor: the match starts straight in **Last Man Standing** (50s),
+  then the **Ring** phase opens.
+- At 60% of the round or LMS timer, map hazards run 35% faster.
+- Step into the ring and stay inside for 1s to escape. The charge fills by
+  itself; leaving the ring or getting hit breaks progress. The ring location
+  is random and synced to all clients.
+- The killer AI uses patrol → investigate → search → chase → recover. It only
+  knows what it sees (line of sight) or hears (loud abilities, hazards, escape
+  work).
+
 ## Map rotation
 
-- **Open Field** — wide open, light cover
-- **Box Arena** — symmetric blocks and lanes
-- **Crusher Hall** — rhythmic crushers that sink flush with the floor to open
-  shortcuts, then rise and crush anyone standing inside
-- **Maze Mania** — classic maze with sliding gates that act as **killer-only
-  doors**: the killer walks straight through while survivors are blocked
+Each map shows its hazard in plain text in the menu and under the HUD timer.
+
+- **Open Field** — wide open, light cover; orange zones flash, then slow you to
+  70% speed and make noise
+- **Box Arena** — symmetric blocks and lanes; no timed hazard, only jump pads
+- **Crusher Hall** — metal crushers rise from the floor and hit for 15 damage;
+  a red flash warns you first
+- **Maze Mania** — classic maze; steel gates slide across paths and block
+  survivors, but the killer walks through
+- **Redline Facility** — central security room and long corridors; five security
+  shutters warn with a red light, then drop and block the path for a few seconds
 
 ## Troubleshooting
 

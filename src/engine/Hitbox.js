@@ -38,24 +38,44 @@ export class Hitbox {
         this.shape = shape;
         this.visualOnly = visualOnly;
         this.hasHit = new Set();
+        this.gameManager = gameManager;
 
-        const mat = makeHitboxMat();
-        const geo = getHitboxGeo(shape, radius, width, depth);
+        // Collision is pure maths. The debug mesh is only built when hitbox
+        // visualisation is on, so normal play never allocates one per attack.
+        this.mesh = null;
+        this.mat = null;
+        if (gameManager.settings.showHitboxes) this.ensureMesh();
+    }
 
-        this.mesh = new THREE.Mesh(geo, mat);
-        this.mesh.position.set(x, 5, z);
-        this.mesh.visible = gameManager.settings.showHitboxes;
-        scene.add(this.mesh);
+    ensureMesh() {
+        if (this.mesh) {
+            this.mesh.visible = true;
+            return;
+        }
+        this.mat = makeHitboxMat();
+        const geo = getHitboxGeo(this.shape, this.radius, this.width, this.depth);
+        this.mesh = new THREE.Mesh(geo, this.mat);
+        this.mesh.position.set(this.x, 5, this.z);
+        this.scene.add(this.mesh);
     }
 
     update(gameManager) {
         this.duration--;
-        this.mesh.material.opacity = (this.duration / this.maxDuration) * 0.5;
-        this.mesh.visible = gameManager.settings.showHitboxes;
+
+        if (gameManager.settings.showHitboxes) {
+            this.ensureMesh();
+            this.mat.opacity = (this.duration / this.maxDuration) * 0.5;
+        } else if (this.mesh) {
+            this.mesh.visible = false;
+        }
 
         if (this.duration <= 0) {
-            this.scene.remove(this.mesh);
-            this.mesh.material.dispose(); // geometry is shared/cached — don't dispose it
+            if (this.mesh) {
+                this.scene.remove(this.mesh);
+                this.mat.dispose(); // geometry is shared/cached - don't dispose it
+                this.mesh = null;
+                this.mat = null;
+            }
             return false;
         }
         return true;

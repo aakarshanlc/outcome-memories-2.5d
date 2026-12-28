@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { checkCircleBoxCollision, checkCircleCircleCollision } from '../engine/Collision.js';
-import { buildNavGrid, worldToCell, nearestFreeCell, computePath } from '../engine/NavGrid.js';
+import { applyKnockback as applyKnockbackImpulse, decayKnockback } from '../engine/Knockback.js';
+import { buildNavGrid, computePath } from '../engine/NavGrid.js';
 import { KillerVariables } from '../config/KillerVariables.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 
 import tripwireModelUrl from '../assets/models/Tripwire/tdoll.obj';
 import tripwireTextureUrl from '../assets/models/Tripwire/player01.png';
@@ -36,19 +38,59 @@ function loadObjModel(url, textureUrl) {
     });
 }
 
+// Skinned models (2011X, Starved) must be cloned with SkeletonUtils: a plain
+// Object3D.clone() shares the original skeleton, whose bones are not in the
+// scene, so the mesh collapses or jumps off-screen.
+function cloneGltfScene(scene) {
+    const copy = cloneSkinned(scene);
+    copy.traverse((node) => {
+        if (node.isMesh) {
+            node.castShadow = true;
+            if (node.isSkinnedMesh) node.frustumCulled = false;
+        }
+    });
+    return copy;
+}
+
 function loadGltfModel(url) {
-    if (modelCache.has(url)) return Promise.resolve(modelCache.get(url).clone(true));
+    if (modelCache.has(url)) return Promise.resolve(cloneGltfScene(modelCache.get(url)));
     const loader = new GLTFLoader();
     return new Promise((resolve, reject) => {
         loader.load(url, (gltf) => {
-            gltf.scene.traverse((node) => {
-                if (node.isMesh) node.castShadow = true;
-            });
             modelCache.set(url, gltf.scene);
-            resolve(gltf.scene.clone(true));
+            resolve(cloneGltfScene(gltf.scene));
         }, undefined, reject);
     });
 }
+
+// Measures the model bounds as rendered.
+// Skinned meshes (2011X, Starved) keep an un-posed bind-pose box on their
+// geometry, which was far from the real on-screen size (2011X ended up tiny
+// and off-centre). Ask each skinned mesh for its posed box instead.
+const _mbTmp = new THREE.Box3();
+function computeModelBounds(root, target = new THREE.Box3()) {
+    target.makeEmpty();
+    root.updateMatrixWorld(true);
+    root.traverse((node) => {
+        if (!node.isMesh || !node.geometry) return;
+        if (node.isSkinnedMesh && typeof node.computeBoundingBox === 'function') {
+            if (node.skeleton) node.skeleton.update();
+            node.computeBoundingBox();
+            if (node.boundingBox && !node.boundingBox.isEmpty()) {
+                _mbTmp.copy(node.boundingBox).applyMatrix4(node.matrixWorld);
+                target.union(_mbTmp);
+                return;
+            }
+        }
+        if (!node.geometry.boundingBox) node.geometry.computeBoundingBox();
+        if (!node.geometry.boundingBox) return;
+        _mbTmp.copy(node.geometry.boundingBox).applyMatrix4(node.matrixWorld);
+        target.union(_mbTmp);
+    });
+    return target;
+}
+
+const SEARCH_OFFSETS = [[16, 0], [0, 16], [-16, 0], [0, -16], [12, 12], [-12, -12]];
 
 export class Killer {
     constructor(scene, controls, color, type = 'Tripwire') {
@@ -135,6 +177,24 @@ export class Killer {
         this.losTarget = null;
         this.losResult = false;
         this.losTimer = 0;
+
+        // ---- AI state machine ----
+        // patrol -> investigate -> search -> chase -> (recover) -> patrol
+        this.aiState = 'patrol';
+        this.aiTarget = null;
+        this.aiLastKnown = null;
+        this.aiSeenTimer = 0;
+        this.aiPatrolIdx = -1;
+        this.aiInvestigatePos = null;
+        this.aiSearchCenter = null;
+        this.aiSearchIdx = 0;
+        this.aiTimer = 0;
+        this.aiHeardFrame = 0;
+        // Sight is capped by line of sight and distance, not map-wide.
+        this.sightRange = Math.min(this.config.ai?.visionRange || 50, this.config.ai?.sightRange || 50);
+        this.hearMult = 2.2;
+        this.knockbackVel = new THREE.Vector3(0, 0, 0);
+        this.knockbackStagger = 0;
     }
 
     swapMesh(finalMesh) {
@@ -151,25 +211,30 @@ export class Killer {
     }
 
     setupModel(model, yawOffset) {
+        // Outer group = what swapMesh moves to the entity position. Scale and
+        // centering offset live on an inner group so swapMesh cannot wipe them.
+        const root = new THREE.Group();
         const yawGroup = new THREE.Group();
         const modelGroup = new THREE.Group();
         modelGroup.rotation.y = yawOffset;
         modelGroup.add(model);
         yawGroup.add(modelGroup);
+        root.add(yawGroup);
 
-        const box = new THREE.Box3().setFromObject(yawGroup);
-        if (box.isEmpty()) return yawGroup;
+        const box = computeModelBounds(yawGroup);
+        if (box.isEmpty()) return root;
 
         const size = box.getSize(new THREE.Vector3());
         const targetHeight = 8;
         const scale = size.y > 0 ? targetHeight / size.y : 1;
         yawGroup.scale.setScalar(scale);
 
-        const finalBox = new THREE.Box3().setFromObject(yawGroup);
-        const center = finalBox.getCenter(new THREE.Vector3());
-        yawGroup.position.sub(center);
+        // Centre left/right and front/back, and stand the feet on the floor
+        // (the entity origin sits 6 units above the floor).
+        const center = box.getCenter(new THREE.Vector3());
+        yawGroup.position.set(-center.x * scale, -6 - box.min.y * scale, -center.z * scale);
 
-        return yawGroup;
+        return root;
     }
 
     setEmissive(colorHex) {
@@ -211,7 +276,17 @@ export class Killer {
         // A stunned killer drops whatever it was winding up.
         this.lungeState = 'idle';
         this.lungeTimer = 0;
+        this.teleportState = 'idle';
+        this.teleportTimer = 0;
+        this.trickeryState = 'idle';
+        this.trickeryTimer = 0;
+        if (this.m1State === 'windup') { this.m1State = 'idle'; this.m1Timer = 0; }
         if (this.grappleState === 'shooting') { this.grappleState = 'idle'; this.removeGrappleLine(); }
+        // Recover state: when the stun ends, investigate what was last known.
+        if (this.isAI) {
+            this.aiTarget = null;
+            if (this.aiState === 'chase') this.aiState = 'recover';
+        }
 
         if (this.type === '2011X' && this.config.rush && !this.isRushing) {
             this.stunCount++;
@@ -222,6 +297,10 @@ export class Killer {
                 this.setGlow(0xff0000);
             }
         }
+    }
+
+    applyKnockback(dx, dz, force) {
+        applyKnockbackImpulse(this, dx, dz, force, 0);
     }
 
     resolveWallStuck(obstacles) {
@@ -267,9 +346,27 @@ export class Killer {
         if (this.stunned > 0) {
             this.stunned--;
             if (this.stunned === 0 && !this.isRushing) this.setGlow(0x550000);
+            // Cooldowns keep ticking down while stunned instead of freezing.
+            if (this.m1Cooldown > 0) this.m1Cooldown--;
+            if (this.ability1Cooldown > 0) this.ability1Cooldown--;
+            if (this.ability2Cooldown > 0) this.ability2Cooldown--;
+            if (this.slowFrames > 0) this.slowFrames--;
             this.velocity.x *= this.damping; this.velocity.z *= this.damping;
-            this.mesh.position.x += this.velocity.x;
-            this.mesh.position.z += this.velocity.z;
+            // Knockback still moves a stunned killer, with wall collision.
+            const sx = this.mesh.position.x + this.velocity.x + this.knockbackVel.x;
+            const sz = this.mesh.position.z + this.velocity.z + this.knockbackVel.z;
+            decayKnockback(this);
+            let stunColX = false, stunColZ = false;
+            for (let obs of obstacles) {
+                const wallTopY = obs.mesh.position.y + 5;
+                if (this.mesh.position.y - 6 < wallTopY - 0.2) {
+                    if (checkCircleBoxCollision(sx, this.mesh.position.z, this.size, obs.x, obs.z, obs.w, obs.d)) stunColX = true;
+                    if (checkCircleBoxCollision(this.mesh.position.x, sz, this.size, obs.x, obs.z, obs.w, obs.d)) stunColZ = true;
+                }
+            }
+            if (!stunColX) this.mesh.position.x = sx; else { this.velocity.x = 0; this.knockbackVel.x = 0; }
+            if (!stunColZ) this.mesh.position.z = sz; else { this.velocity.z = 0; this.knockbackVel.z = 0; }
+            if (this.knockbackStagger > 0) this.knockbackStagger--;
             this.resolveWallStuck(obstacles);
             return;
         }
@@ -277,59 +374,16 @@ export class Killer {
         let dx = 0, dz = 0;
 
         if (this.isAI) {
-            let target = null;
-            let minDistSq = Infinity;
-            const visionSq = (this.config.ai?.visionRange || 9999) ** 2;
-            for (const p of players) {
-                if (p.health <= 0) continue;
-                const pdx = p.mesh.position.x - this.mesh.position.x;
-                const pdz = p.mesh.position.z - this.mesh.position.z;
-                const dSq = pdx * pdx + pdz * pdz;
-                if (dSq < minDistSq && dSq <= visionSq) { minDistSq = dSq; target = p; }
-            }
-
-            if (target) {
-                let tdx = target.mesh.position.x - this.mesh.position.x;
-                let tdz = target.mesh.position.z - this.mesh.position.z;
-                let dist = Math.sqrt(minDistSq);
-
-                const attackRange = this.config.ai?.attackRange || 12;
-                this.controls.m1 = dist <= attackRange;
-
-                if (this.type === 'Tripwire' && this.config.abilities && !this.isRushing) {
-                    this.controls.ability1 = (dist <= (this.config.abilities.grapple?.range || 60) && this.ability1Cooldown <= 0 && this.hasLineOfSight(target, obstacles));
-                    this.controls.ability2 = (dist <= (this.config.abilities.bomb?.throwRange || 80) && this.ability2Cooldown <= 0);
-                }
-                if (this.type === '2011X' && this.config.abilities && !this.isRushing) {
-                    this.controls.ability1 = (dist <= 60 && this.ability1Cooldown <= 0);
-                    this.controls.ability2 = (dist <= 50 && this.ability2Cooldown <= 0);
-                }
-                if (this.type === 'Starved' && this.config.abilities && !this.isRushing) {
-                    const snareCfg = this.config.abilities.snare;
-                    this.controls.ability1 = (this.lungeState === 'idle' && this.ability1Cooldown <= 0 && dist <= 34 && dist > 10);
-                    this.controls.ability2 = (this.ability2Cooldown <= 0 && dist > 18 && dist <= snareCfg.range && this.hasLineOfSight(target, obstacles));
-                }
-
-                if (dist > attackRange) {
-                    this.updateStuckDetection();
-
-                    let dir = null;
-                    if (this.unstickTimer > 0) {
-                        this.unstickTimer--;
-                        dir = { x: Math.sin(this.unstickAngle), z: Math.cos(this.unstickAngle) };
-                    } else if (dist < 15 || (dist < 100 && this.hasLineOfSight(target, obstacles))) {
-                        dir = { x: tdx / dist, z: tdz / dist };
-                    } else {
-                        dir = this.getNavDirection(target, obstacles);
-                    }
-                    if (!dir) dir = { x: tdx / dist, z: tdz / dist };
-                    dx = dir.x;
-                    dz = dir.z;
-                }
+            this.controls.m1 = false;
+            this.controls.ability1 = false;
+            this.controls.ability2 = false;
+            if (gameManager.matchPhase === 'PREP') {
+                // Preparation: the killer can look around but cannot act.
+                this.aiState = 'patrol';
+                this.aiTarget = null;
             } else {
-                this.controls.m1 = false;
-                this.controls.ability1 = false;
-                this.controls.ability2 = false;
+                const aiDir = this.updateAI(players, obstacles, gameManager);
+                if (aiDir) { dx = aiDir.x; dz = aiDir.z; }
             }
         } else {
             if (this.controls.up) dz -= 1;
@@ -347,6 +401,13 @@ export class Killer {
         }
         // During an active leap the direction is locked.
         if (this.lungeState === 'active') { dx = this.lungeDir.x; dz = this.lungeDir.z; }
+
+        // Staggered by a knockback: the launch owns movement for a moment.
+        if (this.knockbackStagger > 0) {
+            this.knockbackStagger--;
+            dx = 0;
+            dz = 0;
+        }
 
         let isMoving = (dx !== 0 || dz !== 0);
         // Ramp to full speed in ~0.4s instead of ~0.8s: the old 0.02 lerp made
@@ -367,8 +428,9 @@ export class Killer {
         if (dx === 0) this.velocity.x *= this.damping;
         if (dz === 0) this.velocity.z *= this.damping;
 
-        let nextX = this.mesh.position.x + this.velocity.x;
-        let nextZ = this.mesh.position.z + this.velocity.z;
+        let nextX = this.mesh.position.x + this.velocity.x + this.knockbackVel.x;
+        let nextZ = this.mesh.position.z + this.velocity.z + this.knockbackVel.z;
+        decayKnockback(this);
 
         let collideX = false, collideZ = false;
         for (let obs of obstacles) {
@@ -379,8 +441,8 @@ export class Killer {
             }
         }
 
-        if (!collideX) this.mesh.position.x = nextX; else this.velocity.x = 0;
-        if (!collideZ) this.mesh.position.z = nextZ; else this.velocity.z = 0;
+        if (!collideX) this.mesh.position.x = nextX; else { this.velocity.x = 0; this.knockbackVel.x = 0; }
+        if (!collideZ) this.mesh.position.z = nextZ; else { this.velocity.z = 0; this.knockbackVel.z = 0; }
 
         if (this.velocity.lengthSq() > 0.1) {
             // Eased shortest-arc turn: no angular snapping when reversing.
@@ -402,7 +464,7 @@ export class Killer {
                 this.updateBomb(players, obstacles, gameManager);
             }
             if (this.type === '2011X' && this.config.abilities) {
-                this.updateTeleport(players, gameManager);
+                this.updateTeleport(players, gameManager, obstacles);
                 this.updateTrickery(players, gameManager);
             }
             if (this.type === 'Starved' && this.config.abilities) {
@@ -473,8 +535,7 @@ export class Killer {
             p.takeDamage(cfg.damage, this);
             if (p.health > 0) {
                 const kl = Math.hypot(pdx, pdz) || 1;
-                p.mesh.position.x += (pdx / kl) * cfg.knockback;
-                p.mesh.position.z += (pdz / kl) * cfg.knockback;
+                p.applyKnockback(pdx / kl, pdz / kl, cfg.knockback);
                 p.hitSpeedBoost = 30; // survivors get a short scramble boost after being launched
             }
             this.lungeState = 'idle';
@@ -564,46 +625,221 @@ export class Killer {
         }
     }
 
-    getNavDirection(target, obstacles) {
-        this.navRepathTimer--;
-        if (this.navRepathTimer <= 0) {
-            this.navRepathTimer = 15;
-            this.computeNavPath(target, obstacles);
-        }
-
-        const path = this.navPath;
-        if (!path || path.length === 0) return null;
-
-        let idx = this.navPathIndex;
-        while (idx < path.length - 1 &&
-               Math.hypot(path[idx].x - this.mesh.position.x, path[idx].z - this.mesh.position.z) < 5) {
-            idx++;
-        }
-        this.navPathIndex = idx;
-
-        const wdx = path[idx].x - this.mesh.position.x;
-        const wdz = path[idx].z - this.mesh.position.z;
-        const wdist = Math.hypot(wdx, wdz);
-        if (wdist < 0.001) return null;
-        return { x: wdx / wdist, z: wdz / wdist };
-    }
-
-    computeNavPath(target, obstacles) {
-        const grid = this.buildNavGrid(obstacles);
-        this.navPath = computePath(this.mesh.position.x, this.mesh.position.z, target.mesh.position.x, target.mesh.position.z, grid);
-        this.navPathIndex = this.navPath ? Math.min(1, this.navPath.length - 1) : 0;
-    }
-
     buildNavGrid(obstacles) {
         return buildNavGrid(obstacles, this.size + 0.5);
     }
 
-    worldToCell(x, z, grid) {
-        return worldToCell(x, z, grid);
+    // ---- AI state machine ----
+    // Perception is limited to line of sight inside sightRange plus fresh
+    // noise events. The killer never reads survivor positions it has not seen
+    // or heard.
+    updateAI(players, obstacles, gm) {
+        const px = this.mesh.position.x, pz = this.mesh.position.z;
+
+        let visible = null, visibleDist = Infinity;
+        for (const p of players) {
+            if (p.health <= 0 || p.escaped) continue;
+            const d = Math.hypot(p.mesh.position.x - px, p.mesh.position.z - pz);
+            if (d > this.sightRange + p.size) continue;
+            if (d > 12 && !this.hasLineOfSight(p, obstacles)) continue;
+            if (d < visibleDist) { visibleDist = d; visible = p; }
+        }
+
+        // Hearing: recent noises inside earshot (loudness * hearMult).
+        let heard = null;
+        if (gm.noises && gm.noises.length) {
+            let best = Infinity;
+            for (const n of gm.noises) {
+                if (n.frame <= this.aiHeardFrame) continue;
+                if (gm.frameCount - n.frame > 150) continue;
+                const d = Math.hypot(n.x - px, n.z - pz);
+                if (d > n.loud * this.hearMult) continue;
+                if (d < best) { best = d; heard = n; }
+            }
+        }
+
+        if (visible) {
+            this.aiTarget = visible;
+            this.aiLastKnown = { x: visible.mesh.position.x, z: visible.mesh.position.z };
+            this.aiSeenTimer = 0;
+            this.aiState = 'chase';
+        } else {
+            this.aiTarget = null;
+            this.aiSeenTimer++;
+            if (this.aiState === 'chase' && this.aiSeenTimer > 75) {
+                this.aiState = 'investigate';
+                this.aiInvestigatePos = this.aiLastKnown ? { ...this.aiLastKnown } : null;
+                this.aiTimer = 240;
+            }
+        }
+
+        if (heard && this.aiState !== 'chase') {
+            this.aiHeardFrame = heard.frame;
+            this.aiState = 'investigate';
+            this.aiInvestigatePos = { x: heard.x, z: heard.z };
+            this.aiTimer = 240;
+        }
+
+        if (this.aiState === 'recover') {
+            this.aiState = this.aiLastKnown ? 'investigate' : 'patrol';
+            this.aiInvestigatePos = this.aiLastKnown ? { ...this.aiLastKnown } : null;
+            this.aiTimer = 240;
+        }
+
+        this.updateStuckDetection();
+        if (this.unstickTimer > 0) {
+            this.unstickTimer--;
+            return { x: Math.sin(this.unstickAngle), z: Math.cos(this.unstickAngle) };
+        }
+
+        const attackRange = this.config.ai?.attackRange || 12;
+
+        if (this.aiState === 'chase') {
+            if (visible) {
+                const dist = visibleDist;
+                this.attackAbilities(visible, dist, obstacles);
+                if (dist <= attackRange) {
+                    this.controls.m1 = true;
+                    return null;
+                }
+                const tdx = visible.mesh.position.x - px;
+                const tdz = visible.mesh.position.z - pz;
+                if (dist < 16 || this.hasLineOfSight(visible, obstacles)) {
+                    return { x: tdx / (dist || 1), z: tdz / (dist || 1) };
+                }
+                if (this.aiLastKnown) {
+                    const dir = this.navMoveTo(this.aiLastKnown.x, this.aiLastKnown.z, obstacles);
+                    if (dir) return dir;
+                }
+                return { x: tdx / (dist || 1), z: tdz / (dist || 1) };
+            }
+            if (this.aiLastKnown) {
+                const d = Math.hypot(this.aiLastKnown.x - px, this.aiLastKnown.z - pz);
+                if (d < 8) {
+                    this.startSearch(this.aiLastKnown.x, this.aiLastKnown.z);
+                } else {
+                    const dir = this.navMoveTo(this.aiLastKnown.x, this.aiLastKnown.z, obstacles);
+                    if (dir) return dir;
+                }
+            }
+        }
+
+        if (this.aiState === 'investigate') {
+            const pos = this.aiInvestigatePos;
+            if (!pos) {
+                this.aiState = 'patrol';
+            } else {
+                this.aiTimer--;
+                const d = Math.hypot(pos.x - px, pos.z - pz);
+                if (d < 8 || this.aiTimer <= 0) {
+                    this.startSearch(pos.x, pos.z);
+                } else {
+                    const dir = this.navMoveTo(pos.x, pos.z, obstacles);
+                    if (dir) return dir;
+                    this.startSearch(pos.x, pos.z);
+                }
+            }
+        }
+
+        if (this.aiState === 'search') {
+            this.aiTimer--;
+            if (this.aiTimer <= 0) {
+                this.aiState = 'patrol';
+            } else {
+                const c = this.aiSearchCenter;
+                const off = SEARCH_OFFSETS[this.aiSearchIdx % SEARCH_OFFSETS.length];
+                const sx = Math.max(-88, Math.min(88, c.x + off[0]));
+                const sz = Math.max(-88, Math.min(88, c.z + off[1]));
+                if (Math.hypot(sx - px, sz - pz) < 6) {
+                    this.aiSearchIdx++;
+                    this.aiTimer -= 24;
+                }
+                const dir = this.navMoveTo(sx, sz, obstacles);
+                if (dir) return dir;
+                this.aiSearchIdx++;
+            }
+        }
+
+        this.aiState = 'patrol';
+        return this.patrolDirection(obstacles, gm);
     }
 
-    nearestFreeCell(cell, grid) {
-        return nearestFreeCell(cell, grid);
+    attackAbilities(target, dist, obstacles) {
+        if (this.isRushing) return;
+        if (this.type === 'Tripwire' && this.config.abilities) {
+            this.controls.ability1 = (dist <= (this.config.abilities.grapple?.range || 60) && this.ability1Cooldown <= 0 && this.hasLineOfSight(target, obstacles));
+            this.controls.ability2 = (dist <= (this.config.abilities.bomb?.throwRange || 80) && this.ability2Cooldown <= 0);
+        }
+        if (this.type === '2011X' && this.config.abilities) {
+            this.controls.ability1 = (dist <= 60 && this.ability1Cooldown <= 0);
+            this.controls.ability2 = (dist <= 50 && this.ability2Cooldown <= 0);
+        }
+        if (this.type === 'Starved' && this.config.abilities) {
+            const snareCfg = this.config.abilities.snare;
+            this.controls.ability1 = (this.lungeState === 'idle' && this.ability1Cooldown <= 0 && dist <= 34 && dist > 10);
+            this.controls.ability2 = (this.ability2Cooldown <= 0 && dist > 18 && dist <= snareCfg.range && this.hasLineOfSight(target, obstacles));
+        }
+    }
+
+    startSearch(x, z) {
+        this.aiState = 'search';
+        this.aiSearchCenter = { x, z };
+        this.aiSearchIdx = 0;
+        this.aiTimer = 150;
+        this.navGoal = null;
+    }
+
+    patrolDirection(obstacles, gm) {
+        const pts = gm.getPatrolPoints ? gm.getPatrolPoints() : [];
+        if (!pts.length) return null;
+        let idx = this.aiPatrolIdx;
+        if (idx < 0 || idx >= pts.length) idx = Math.floor(Math.random() * pts.length);
+        let pt = pts[idx];
+        const px = this.mesh.position.x, pz = this.mesh.position.z;
+        if (Math.hypot(pt.x - px, pt.z - pz) < 8 || this.aiTimer <= 0) {
+            // Pick a new point, never the same one twice in a row.
+            let next = Math.floor(Math.random() * pts.length);
+            for (let t = 0; t < 5 && next === idx; t++) next = Math.floor(Math.random() * pts.length);
+            idx = next;
+            pt = pts[idx];
+            this.aiPatrolIdx = idx;
+            this.aiTimer = 600; // route timeout: repick if a patrol leg is blocked
+            this.navGoal = null;
+        } else {
+            this.aiTimer--;
+        }
+        const dir = this.navMoveTo(pt.x, pt.z, obstacles);
+        if (dir) return dir;
+        const dx = pt.x - px, dz = pt.z - pz;
+        const d = Math.hypot(dx, dz) || 1;
+        return { x: dx / d, z: dz / d };
+    }
+
+    // Path to an arbitrary point (patrol / investigate / search / last known).
+    navMoveTo(x, z, obstacles) {
+        const px = this.mesh.position.x, pz = this.mesh.position.z;
+        const goalMoved = !this.navGoal || Math.hypot(this.navGoal.x - x, this.navGoal.z - z) > 8;
+        this.navRepathTimer--;
+        if (this.navRepathTimer <= 0 || goalMoved || !this.navPath) {
+            this.navRepathTimer = 20;
+            this.navGoal = { x, z };
+            const grid = this.buildNavGrid(obstacles);
+            this.navPath = computePath(px, pz, x, z, grid);
+            this.navPathIndex = this.navPath ? Math.min(1, this.navPath.length - 1) : 0;
+        }
+        const path = this.navPath;
+        if (!path || path.length === 0) return null;
+        let idx = this.navPathIndex;
+        while (idx < path.length - 1 &&
+               Math.hypot(path[idx].x - px, path[idx].z - pz) < 5) {
+            idx++;
+        }
+        this.navPathIndex = idx;
+        const wdx = path[idx].x - px;
+        const wdz = path[idx].z - pz;
+        const wdist = Math.hypot(wdx, wdz);
+        if (wdist < 0.001) return null;
+        return { x: wdx / wdist, z: wdz / wdist };
     }
 
     updateM1(players, gameManager, dx, dz) {
@@ -641,7 +877,7 @@ export class Killer {
         }
     }
 
-    updateTeleport(players, gameManager) {
+    updateTeleport(players, gameManager, obstacles) {
         const tpCfg = this.config.abilities.teleport;
         if (this.controls.ability1 && this.ability1Cooldown <= 0 && this.teleportState === 'idle') {
             this.teleportState = 'windup';
@@ -653,16 +889,21 @@ export class Killer {
         if (this.teleportState === 'windup') {
             this.teleportTimer--;
             if (this.teleportTimer <= 0) {
-                let target = players[Math.floor(Math.random() * players.length)];
-                if (target && target.health > 0) {
-                    let angle = Math.random() * Math.PI * 2;
-                    this.mesh.position.x = target.mesh.position.x + Math.cos(angle) * 20;
-                    this.mesh.position.z = target.mesh.position.z + Math.sin(angle) * 20;
-
-                    this.mesh.position.x = Math.max(-90, Math.min(90, this.mesh.position.x));
-                    this.mesh.position.z = Math.max(-90, Math.min(90, this.mesh.position.z));
-
-                    gameManager.spawnHitbox(this.mesh.position.x, this.mesh.position.z, tpCfg.arriveRadius, 10, this, 'teleport_arrive', 0, { applyBleed: true, bleedDuration: tpCfg.bleedDuration }, 'sphere');
+                // Pick a random living survivor, then try landing spots around
+                // them until one is clear of walls (never teleport into geometry).
+                const alive = players.filter(p => p && p.health > 0 && !p.escaped);
+                const target = alive.length ? alive[Math.floor(Math.random() * alive.length)] : null;
+                if (target && obstacles) {
+                    for (let attempt = 0; attempt < 16; attempt++) {
+                        const angle = Math.random() * Math.PI * 2;
+                        const tx = Math.max(-90, Math.min(90, target.mesh.position.x + Math.cos(angle) * 20));
+                        const tz = Math.max(-90, Math.min(90, target.mesh.position.z + Math.sin(angle) * 20));
+                        if (this.posBlocked(tx, tz, this.size + 0.5, obstacles)) continue;
+                        this.mesh.position.x = tx;
+                        this.mesh.position.z = tz;
+                        gameManager.spawnHitbox(tx, tz, tpCfg.arriveRadius, 10, this, 'teleport_arrive', 0, { applyBleed: true, bleedDuration: tpCfg.bleedDuration }, 'sphere');
+                        break;
+                    }
                 }
                 this.navPath = null;
                 this.navRepathTimer = 0;

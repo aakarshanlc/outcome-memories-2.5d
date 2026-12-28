@@ -7,6 +7,22 @@ import defaultLmsTrack from '../assets/music/Eternal Hope, Eternal Fight.mp3';
 
 const sfxModules = import.meta.glob('../assets/sfx/**/*.mp3', { eager: true, query: '?url', import: 'default' });
 
+// Characters whose own sound pack is missing an action reuse the closest
+// existing sound, so no ability fires in silence.
+const SFX_ALIASES = {
+    'Starved:m1': ['2011X', 'killer_m1'],
+    'Starved:m1_hit': ['2011X', 'killer_m1_hit'],
+    'Starved:bomb_throw': ['Tripwire', 'bomb_throw'],
+    'Starved:grapple': ['Tripwire', 'grapple'],
+    'Tripwire:m1': ['2011X', 'killer_m1'],
+    'Tripwire:m1_hit': ['2011X', 'killer_m1_hit'],
+    'Tripwire:bomb_explode': ['Map', 'block_sink'],
+    'Blaze:firewall': ['Sonic', 'dash'],
+    'Blaze:sol_flame': ['Sonic', 'dash'],
+    'Cream:dash': ['Sonic', 'dash'],
+    'Cream:heal': ['Tails', 'fly']
+};
+
 export class AudioManager {
     constructor() {
         this.musicVolume = 0.5;
@@ -20,6 +36,7 @@ export class AudioManager {
             menu: menuTrack,
             Tripwire: tripwireTrack,
             '2011X': x2011Track,
+            Starved: x2011Track, // no Starved chase track yet: share 2011X's
             Tails_lms: tailsLmsTrack,
             Knuckles_lms: knucklesLmsTrack,
             default_lms: defaultLmsTrack
@@ -103,7 +120,11 @@ export class AudioManager {
         if (this.sfxCooldowns[cooldownKey] && now - this.sfxCooldowns[cooldownKey] < 100) return;
         this.sfxCooldowns[cooldownKey] = now;
 
-        const sounds = this.sfxLibrary[charName]?.[actionName];
+        let sounds = this.sfxLibrary[charName]?.[actionName];
+        if (!sounds || sounds.length === 0) {
+            const alias = SFX_ALIASES[`${charName}:${actionName}`];
+            if (alias) sounds = this.sfxLibrary[alias[0]]?.[alias[1]];
+        }
         if (sounds && sounds.length > 0) {
             let url = sounds[0];
             if (sounds.length > 1) {

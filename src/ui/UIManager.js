@@ -1,6 +1,8 @@
 import { GFX_PRESETS, GFX_RESOLUTION_STEPS } from '../engine/Engine.js';
 import { SurvivorVariables } from '../config/SurvivorVariables.js';
 import { KillerVariables } from '../config/KillerVariables.js';
+import { getHazardNote } from '../config/MapVariables.js';
+import { MatchConfig } from '../config/MatchVariables.js';
 
 // Ability cooldowns shown in the guide are read live from these configs, so
 // the numbers can never drift from the actual game balance.
@@ -15,21 +17,21 @@ const SURVIVOR_GUIDES = {
         lore: 'Fastest thing alive. Sonic bullies the killer with pure speed - bait attacks, waste the killer\'s time, then dash away before they can land a hit.',
         abilities: (c) => [
             { key: 'AB1', name: 'Spin Dash',
-              desc: `Wind up briefly, then burst forward at triple speed for ${sec(c.dash.duration)}.`,
-              use: 'Hold a direction and tap it to disengage a chase, cross a dangerous open area, or reach the escape ring. The short windup means dont use it point-blank in the killers face.',
-              cd: `Cooldown ${sec(c.dash.cooldown)} after the dash ends` },
-            { key: 'AB2', name: 'Insta-Shield',
-              desc: `Tap for a ${sec(c.shield.window)} window that completely negates the next hit you take, plus a short speed burst on a successful block.`,
-              use: 'Time it against telegraphed attacks: a killers swing windup, a grapple connecting, or a bomb landing. It eats the hit AND its side effects - but passive bleed damage still gets through.',
-              cd: `Cooldown ${sec(c.shield.cooldown)}` }
+              desc: `Wind up briefly, then burst forward at ${c.dash.multiplier}× speed for ${sec(c.dash.duration)}.`,
+              use: "Hold a direction and tap it to disengage a chase, cross a dangerous open area, or reach the escape ring. The short windup means don't use it point-blank in the killer's face.",
+              cd: `Cooldown ${sec(c.dash.cooldown)}` },
+            { key: 'AB2', name: 'Sonic Boom',
+              desc: `After a short windup, a shockwave bursts out to ${c.boom.radius} units: every killer in range is knocked back hard and slowed to ${Math.round(c.boom.slowMult * 100)}% speed for ${sec(c.boom.slowDuration)}.`,
+              use: 'You have to be close for it to land, so treat it as a panic button: get the killer off a teammate, break a lunge, or buy the last second you need to reach the ring.',
+              cd: `Cooldown ${sec(c.boom.cooldown)}` }
         ]
     },
     Tails: {
         role: 'Support · ranged stun + carries',
-        lore: 'The teams utility brain. Tails locks down the killer from range and ferries slower teammates over danger with his twin tails.',
+        lore: "The team's utility brain. Tails locks down the killer from range and ferries slower teammates over danger with his twin tails.",
         abilities: (c) => [
             { key: 'AB1', name: 'Charged Taser',
-              desc: `Hold to charge (you slow down), release to fire a projectile. Base stun ${sec(c.gun.stunDuration)}, up to ~3s fully charged.`,
+              desc: `Hold to charge (you slow down), release to fire a projectile. Base stun ${sec(c.gun.stunDuration)}, up to ${sec(c.gun.stunDuration + (c.gun.bonusStun ?? 120))} fully charged.`,
               use: 'Pre-charge around corners or when the killer commits to a lunge. A fully charged shot can interrupt an ability mid-use. Your movement is halved while charging - never charge in the open.',
               cd: `Cooldown ${sec(c.gun.cooldown)} after firing` },
             { key: 'AB2', name: 'Flight',
@@ -43,8 +45,8 @@ const SURVIVOR_GUIDES = {
         lore: 'The only survivor who can stand his ground. Knuckles parries killers out of their attacks and punches them into next week - briefly.',
         abilities: (c) => [
             { key: 'AB1', name: 'Guard Parry',
-              desc: `Brace for ${sec(c.parry.duration)}: a killers strike inside melee range is fully negated - they are stunned ${sec(c.parry.stunDuration)} and you heal a little.`,
-              use: 'Read the killers windup and brace right before it lands. Bleed and distant chip damage pass straight through the guard. A whiffed parry leaves you slowed and vulnerable.',
+              desc: `Brace for ${sec(c.parry.duration)}: a killer's strike inside melee range is fully negated - they are stunned ${sec(c.parry.stunDuration)}, you heal a little, and you get a short speed burst.`,
+              use: "Read the killer's windup and brace right before it lands. Bleed and distant chip damage pass straight through the guard. A whiffed parry leaves you slowed and vulnerable.",
               cd: `Cooldown ${sec(c.parry.cooldown)}` },
             { key: 'AB2', name: 'Meteor Punch',
               desc: `Short windup, then a lunging punch that stuns the killer ${sec(c.punch.stunDuration)} and knocks them back hard.`,
@@ -58,7 +60,7 @@ const SURVIVOR_GUIDES = {
         abilities: (c) => [
             { key: 'AB1', name: 'Cheese Healing',
               desc: `Sends Cheese to the nearest survivor, healing everyone nearby every ${sec(c.heal.tickInterval)} for ${sec(c.heal.baseDuration)} (up to ${sec(c.heal.maxDuration)} with perfect QTEs). Hit the green zone on each QTE to extend it.`,
-              use: `Start healing right AFTER the killer disengages - taking damage over ${c.heal.dmgCancelThreshold} damage cancels it and adds a big ${sec(c.heal.hitPenalty)} penalty. Cheese follows your target, so you can keep a moving teammate topped up.`,
+              use: `Start healing right AFTER the killer disengages - taking more than ${c.heal.dmgCancelThreshold} damage cancels it and adds a big ${sec(c.heal.hitPenalty)} penalty. Cheese follows your target, so you can keep a moving teammate topped up.`,
               cd: `Cooldown ${sec(c.heal.cooldown)}` },
             { key: 'AB2', name: 'Ram Dash',
               desc: `Dash for ${sec(c.dash.duration)} with ${Math.round(c.dash.dmgReduction * 100)}% damage reduction; colliding with the killer launches them away.`,
@@ -72,11 +74,11 @@ const SURVIVOR_GUIDES = {
         abilities: (c) => [
             { key: 'AB1', name: 'Fire Wall',
               desc: `Places a burning wall (up to 3 at once) that blocks the killer, damages them if they chew through its ${c.Firewall.health} HP, slows them inside, and speeds up survivors.`,
-              use: 'Drop it in chokepoints, doorways, or between the killer and a downed teammate. You and allies run straight through - the killer cannot. Watch the killer chew through: 3 basic attacks and its gone.',
+              use: "Drop it in chokepoints, doorways, or between the killer and a downed teammate. You and allies run straight through - the killer cannot. Watch the killer chew through: 3 basic attacks and it's gone.",
               cd: `Cooldown ${sec(c.Firewall.cooldown)} per wall` },
             { key: 'AB2', name: 'Sol Flame',
-              desc: `Ignite a flame aura for ${sec(c.SolFlame.duration)}: the first touch launches the killer back and slows them.`,
-              use: 'Counter aggressive lunges and grapples - the knockback cancels their momentum. Also great as a last-second escape when the killer is on top of you.',
+              desc: `Release a flame wave that travels outward up to ${c.SolFlame.range} units. The first time it reaches a killer, they are knocked back and slowed to ${Math.round(c.SolFlame.slowMult * 100)}% speed for ${sec(c.SolFlame.slowDuration)}. Blaze cannot move while the wave is travelling.`,
+              use: 'Aim it down a chase lane or at a killer closing in, then let the wave push them off you or a teammate. The channel is cancelled if you take a hit while using it, so start it at a safe moment.',
               cd: `Cooldown ${sec(c.SolFlame.cooldown)}` }
         ]
     },
@@ -86,7 +88,7 @@ const SURVIVOR_GUIDES = {
         abilities: (c) => [
             { key: 'AB1', name: 'Blink',
               desc: `After a ${sec(c.blink.windup)} channel, teleport up to ${c.blink.distance} units forward - the game picks the farthest safe spot, so you never land inside a wall.`,
-              use: 'Blink over maze walls, crusher blocks or straight out of a corner. The windup cancels if you take damage, so blink BEFORE the killer reaches you, not while theyre hitting you.',
+              use: "Blink over maze walls, crusher blocks or straight out of a corner. The windup cancels if you take damage, so blink BEFORE the killer reaches you, not while they're hitting you.",
               cd: `Cooldown ${sec(c.blink.cooldown)} on a successful blink` }
         ]
     }
@@ -102,7 +104,7 @@ const KILLER_GUIDES = {
               use: 'Your bread and butter - swing when a survivor is inside the wind-up range, not before.' },
             { key: 'AB1', name: 'Grapple',
               desc: `Fires a hook up to ${c.abilities.grapple.range} units in line of sight. On hit: ${c.abilities.grapple.damage} damage, then it DRAGS the survivor to you.`,
-              use: 'Punish survivors crossing open ground and yank them off the escape ring. It fails on walls - dont waste it through cover.',
+              use: "Punish survivors crossing open ground and yank them off the escape ring. It fails on walls - don't waste it through cover.",
               cd: `Cooldown ${sec(c.abilities.grapple.cooldown)}` },
             { key: 'AB2', name: 'Bomb',
               desc: `Place a bomb (press again after 3s to throw it at the nearest survivor). Impact ${c.abilities.bomb.impactDamage} / proximity ${c.abilities.bomb.proximityDamage} damage in a ${c.abilities.bomb.explodeRadius} radius.`,
@@ -115,7 +117,7 @@ const KILLER_GUIDES = {
         lore: 'A corrupted executable that does not stop. 2011X turns being stunned into fuel - every stun brings the rush closer.',
         abilities: (c) => [
             { key: 'M1', name: 'Flurry',
-              desc: `6 rapid hits of ${c.m1.damage} damage each with bleed (${sec(c.m1.bleedDuration)} of blood loss).`,
+              desc: `${c.m1.hitCount || 1} rapid hits of ${c.m1.damage} damage each with bleed (${sec(c.m1.bleedDuration)} of blood loss).`,
               use: 'Hold survivors in place with your abilities, then let the flurry rip - individual hits are small but the bleed adds up.' },
             { key: 'AB1', name: 'Blink Teleport',
               desc: `After a ${sec(c.abilities.teleport.windup)} channel, reappear beside a random survivor - a bloody shockwave marks your arrival.`,
@@ -139,7 +141,7 @@ const KILLER_GUIDES = {
               use: 'Pair with Snare: rooted survivors eat every swing.' },
             { key: 'AB1', name: 'Pounce',
               desc: `Telegraphed ${sec(c.abilities.lunge.windup)} crouch, then a violent leap: ${c.abilities.lunge.damage} damage plus a huge knockback to whatever it hits.`,
-              use: 'Launch over pallets of space or cut off a fleeing survivor. The windup screams - use it when theyre committed to a straight line, not in a juke-fight.',
+              use: "Leap across open ground or cut off a fleeing survivor. The windup is loud - use it when they're committed to a straight line, not in a juke-fight.",
               cd: `Cooldown ${sec(c.abilities.lunge.cooldown)}` },
             { key: 'AB2', name: 'Snare Toss',
               desc: `Hurls a trap up to ${c.abilities.snare.range} units (line of sight). A hit survivor is ROOTED in place for ${sec(c.abilities.snare.rootDuration)} and takes ${c.abilities.snare.damage} damage.`,
@@ -156,12 +158,12 @@ const SURVIVOR_ACCENTS = {
     Knuckles: '#ff5f6d',
     Cream: '#ff9ecb',
     Blaze: '#ff7a45',
-    Gaster: '#a48bff'
+    Gaster: '#cfd3dc'
 };
 
 const KILLER_ACCENTS = {
     Tripwire: '#ff4d5e',
-    '2011X': '#9a6bff',
+    '2011X': '#d9363e',
     Starved: '#ff9d4d'
 };
 
@@ -267,61 +269,117 @@ export class UIManager {
         const gm = this.gameManager;
         this.hudEntity = (gm.mode === 'online' && gm.myEntity) || gm.players[0] || null;
         this._pipCache = { a1: null, a2: null, hp: null, char: null };
+        this._pipMax = { a1: 0, a2: 0 };
+        this._matchHudKey = '';
 
         const charName = this.hudEntity ? (this.hudEntity.characterName || this.hudEntity.type || '') : '';
         const isKiller = !!(gm.killers && gm.killers.includes(this.hudEntity));
+        // Show the real key for this player's slot instead of the generic AB1/AB2.
+        const scheme = this.hudEntity && this.hudEntity.controlId ? gm.controls.getScheme(this.hudEntity.controlId) : null;
+        const keyLabel = (raw, fallback) => {
+            if (!raw) return fallback;
+            const k = String(raw).toLowerCase();
+            if (k === ' ') return 'SPACE';
+            if (k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright') return k.slice(5).toUpperCase();
+            return k.toUpperCase();
+        };
+        const ab1Key = scheme ? keyLabel(scheme.ability1, 'AB1') : 'AB1';
+        const ab2Key = scheme ? keyLabel(scheme.ability2, 'AB2') : 'AB2';
         this.root.innerHTML = `
             <div id="hud">
                 <div id="hud-top">
-                    <div class="hud-phase-chip">
-                        <span class="hud-phase-dot"></span>
-                        <span id="phase-text"></span>
+                    <div id="hud-score">
+                        <div class="hs-cell hs-phase"><span id="phase-text"></span></div>
+                        <div class="hs-cell hs-timer" id="timer-text"></div>
                     </div>
-                    <div id="timer-text"></div>
+                    <div id="hud-hazard-note"></div>
+                </div>
+                <div id="hud-prompt">
+                    <span id="hud-prompt-text"></span>
+                    <div id="hud-prompt-bar"><div id="hud-prompt-fill"></div></div>
                 </div>
                 ${this.hudEntity ? `
                 <div id="hud-bottom">
-                    <div class="hud-id">
-                        <span class="hud-id-kicker">${isKiller ? 'HUNTER' : 'SURVIVOR'}</span>
-                        <span id="hud-char">${charName.toUpperCase() || '—'}</span>
+                    <div class="hud-identity${isKiller ? ' is-killer' : ''}">
+                        <span class="hud-role${isKiller ? ' is-killer' : ''}">${isKiller ? 'KILLER' : 'SURVIVOR'}</span>
+                        <span id="hud-char">${(charName || '—').toUpperCase()}</span>
                     </div>
+                    ${typeof this.hudEntity.health === 'number' ? `
+                    <div id="hud-hp">
+                        <div id="hud-hp-fill"></div>
+                        <span id="hud-hp-text"></span>
+                    </div>` : ''}
                     <div class="hud-pip" id="pip-a1">
                         <div class="pip-fill"></div>
-                        <span class="pip-key">AB1</span>
+                        <span class="pip-key">${ab1Key}</span>
                         <span class="pip-label">READY</span>
                     </div>
                     <div class="hud-pip" id="pip-a2">
                         <div class="pip-fill"></div>
-                        <span class="pip-key">AB2</span>
+                        <span class="pip-key">${ab2Key}</span>
                         <span class="pip-label">READY</span>
                     </div>
-                    ${typeof this.hudEntity.health === 'number' ? `
-                    <div id="hud-hp">
-                        <span class="hud-hp-caption">VITALS</span>
-                        <div id="hud-hp-fill"></div>
-                        <span id="hud-hp-text"></span>
-                    </div>` : ''}
                 </div>` : ''}
             </div>
         `;
         this.hudElement = this.root.querySelector('#hud');
     }
 
+    // Map hazard note and escape-ring prompt. Called every tick by the host
+    // match loop and by guest snapshots; DOM writes only when text changes.
+    updateMatchHud(gm) {
+        if (!this.hudElement) return;
+        const noteEl = this.root.querySelector('#hud-hazard-note');
+        if (noteEl) {
+            const map = gm.gameSetup ? gm.gameSetup.selectedMap : '';
+            const note = getHazardNote(map);
+            const text = note ? `${map.toUpperCase()} · ${note}` : '';
+            if (noteEl.textContent !== text) noteEl.textContent = text;
+        }
+
+        // Prompt for the local survivor only.
+        let promptLabel = '', pct = 0;
+        const e = this.hudEntity;
+        if (gm.escapeActive && e && !e.isKiller && e.characterName && e.health > 0 && !e.escaped) {
+            const d = Math.hypot(e.mesh.position.x - gm.escapeX, e.mesh.position.z - gm.escapeZ);
+            if (d <= MatchConfig.escapeRadius) {
+                promptLabel = 'ESCAPING';
+                pct = Math.min(100, (gm.myEscapeProgress() / MatchConfig.escapeInteractTicks) * 100);
+            }
+        }
+
+        const key = `${promptLabel}|${Math.round(pct)}`;
+        if (key === this._matchHudKey) return;
+        this._matchHudKey = key;
+
+        const promptEl = this.root.querySelector('#hud-prompt');
+        if (promptEl) {
+            promptEl.classList.toggle('visible', !!promptLabel);
+            const textEl = promptEl.querySelector('#hud-prompt-text');
+            const fillEl = promptEl.querySelector('#hud-prompt-fill');
+            if (textEl) textEl.textContent = promptLabel ? `${promptLabel}  ${Math.round(pct)}%` : '';
+            if (fillEl) fillEl.style.width = `${promptLabel ? Math.round(pct) : 0}%`;
+        }
+    }
+
     updateHUD(phase, timeLeft, isRush = false) {
         if (!this.hudElement) return;
-        const timerText = Math.max(0, Math.ceil(timeLeft));
+        const secs = Math.max(0, Math.ceil(timeLeft));
+        const timerText = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
         const key = `${phase}|${timerText}|${isRush}`;
         if (key !== this.lastHudKey) {
             this.lastHudKey = key;
-            const phaseText = isRush ? 'RUSH' : phase;
-            const phaseColor = isRush ? '#ff5468' : '#b9b8c3';
-
             const phaseEl = this.root.querySelector('#phase-text');
             const timerEl = this.root.querySelector('#timer-text');
-            if (phaseEl) { phaseEl.style.color = phaseColor; phaseEl.innerText = phaseText; }
-            if (timerEl) { timerEl.style.color = isRush ? '#ff5468' : '#ffffff'; timerEl.innerText = `${timerText}s`; }
+            if (phaseEl) phaseEl.innerText = isRush ? 'RUSH' : phase;
+            if (timerEl) timerEl.innerText = timerText;
             const hudTop = this.root.querySelector('#hud-top');
-            if (hudTop) hudTop.classList.toggle('is-rush', !!isRush);
+            if (hudTop) {
+                hudTop.classList.toggle('is-rush', !!isRush);
+                hudTop.classList.toggle('is-prep', phase === 'PREPARE');
+                hudTop.classList.toggle('is-lms', phase === 'LAST MAN STANDING');
+                hudTop.classList.toggle('is-escape', phase === 'RING' || phase === 'ESCAPE!');
+            }
         }
         this.updateAbilityPips();
     }
@@ -334,6 +392,9 @@ export class UIManager {
         const setPip = (id, cd) => {
             const pip = this.root.querySelector(id);
             if (!pip) return;
+            // Track the longest cooldown seen per slot so the fill bar matches
+            // that ability's real cooldown (was a hard-coded 600 ticks).
+            if (cd > 0) this._pipMax[id] = Math.max(this._pipMax[id] || 0, cd);
             const secs = Math.ceil(cd / 60);
             if (cache[id] === secs) return;
             cache[id] = secs;
@@ -341,7 +402,7 @@ export class UIManager {
             pip.classList.toggle('ready', ready);
             const fill = pip.querySelector('.pip-fill');
             if (fill) {
-                const max = 600;
+                const max = Math.max(60, this._pipMax[id] || 0);
                 fill.style.height = ready ? '0%' : `${Math.min(100, (cd / max) * 100)}%`;
             }
             const label = pip.querySelector('.pip-label');
@@ -361,7 +422,7 @@ export class UIManager {
                 const text = this.root.querySelector('#hud-hp-text');
                 if (fill) {
                     fill.style.width = rounded + '%';
-                    fill.style.background = pct > 0.6 ? '#3ddc6b' : pct > 0.3 ? '#ffd24a' : '#ff4444';
+                    fill.style.background = pct > 0.6 ? '#4be08d' : pct > 0.3 ? '#ffbe5c' : '#ff2f3d';
                 }
                 if (text) text.textContent = `${Math.ceil(e.health)}/${e.maxHealth}`;
             }
@@ -369,6 +430,8 @@ export class UIManager {
     }
 
     // ================= OVERLAYS =================
+    // (toast / pause / results live below)
+
 
     showLoadingScreen() {
         this.hideAll();
@@ -599,8 +662,8 @@ export class UIManager {
                 navFoot: `<span class="nav-meta">Couch co-op · 1–4 players</span>`,
                 main: `
                     <div class="menu-hints">
-                        <span><b>&#9650;&#9660;</b>Navigate</span>
-                        <span><b>&#9679;</b>Confirm</span>
+                        <span><b>P1</b>WASD move · Q / E abilities · Space attack</span>
+                        <span><b>P2</b>Arrows move · / and . abilities · Enter attack</span>
                     </div>
                 `
             });
@@ -819,6 +882,11 @@ export class UIManager {
                                     <span class="row-fill"></span>
                                     <button class="row-btn is-cycle" id="btn-cycle-map" data-text="${s.selectedMap}"><span id="map-name">${s.selectedMap}</span></button>
                                 </div>
+                                <div class="row">
+                                    <span class="row-label">Hazard</span>
+                                    <span class="row-fill"></span>
+                                    <span class="row-text" id="map-hazard-note">${getHazardNote(s.selectedMap)}</span>
+                                </div>
                             </div>
                         </section>
                     </div>
@@ -920,11 +988,21 @@ export class UIManager {
                 <span class="row-text" id="lobby-map-name">${s.selectedMap}</span>
                 <button class="row-btn" id="lobby-map" data-text="CHANGE">Change</button>
             </div>
+            <div class="row">
+                <span class="row-label">Hazard</span>
+                <span class="row-fill"></span>
+                <span class="row-text" id="lobby-hazard-note">${getHazardNote(s.selectedMap)}</span>
+            </div>
         ` : `
             <div class="row">
                 <span class="row-label">Map</span>
                 <span class="row-fill"></span>
                 <span class="row-text">${s.selectedMap}</span>
+            </div>
+            <div class="row">
+                <span class="row-label">Hazard</span>
+                <span class="row-fill"></span>
+                <span class="row-text">${getHazardNote(s.selectedMap)}</span>
             </div>
             <div class="row">
                 <span class="row-label">Survivors</span>
@@ -1132,9 +1210,11 @@ export class UIManager {
 
                 const mapBtn = document.getElementById('lobby-map');
                 if (mapBtn) mapBtn.onclick = () => {
-                    const maps = ['Open Field', 'Box Arena', 'Crusher Hall', 'Maze Mania'];
+                    const maps = ['Open Field', 'Box Arena', 'Crusher Hall', 'Maze Mania', 'Redline Facility'];
                     const s = gm.gameSetup;
                     s.selectedMap = maps[(maps.indexOf(s.selectedMap) + 1) % maps.length];
+                    const noteEl = document.getElementById('lobby-hazard-note');
+                    if (noteEl) noteEl.innerText = getHazardNote(s.selectedMap);
                     gm.pushLobby();
                     this.showScreen('lobby');
                 };
@@ -1268,9 +1348,15 @@ export class UIManager {
             document.getElementById('btn-cycle-surv-count').onclick = () => {
                 let count = this.gameManager.gameSetup.survivorCount;
                 count = (count % 4) + 1;
-                this.gameManager.gameSetup.survivorCount = count;
+                const s = this.gameManager.gameSetup;
+                s.survivorCount = count;
 
-                this.gameManager.gameSetup.selectedSurvivors = ['Sonic', 'Tails', 'Knuckles', 'Blaze'].slice(0, count);
+                // Keep the characters already picked; only fill the new slots.
+                const defaults = ['Sonic', 'Tails', 'Knuckles', 'Cream', 'Blaze'];
+                const current = s.selectedSurvivors || [];
+                const next = [];
+                for (let i = 0; i < count; i++) next.push(current[i] || defaults[i] || 'Sonic');
+                s.selectedSurvivors = next;
                 this.showScreen('setup');
             };
 
@@ -1329,11 +1415,13 @@ export class UIManager {
             };
 
             document.getElementById('btn-cycle-map').onclick = () => {
-                const maps = ['Open Field', 'Box Arena', 'Crusher Hall', 'Maze Mania'];
+                const maps = ['Open Field', 'Box Arena', 'Crusher Hall', 'Maze Mania', 'Redline Facility'];
                 let current = maps.indexOf(this.gameManager.gameSetup.selectedMap);
                 current = (current + 1) % maps.length;
                 this.gameManager.gameSetup.selectedMap = maps[current];
                 document.getElementById('map-name').innerText = maps[current];
+                const noteEl = document.getElementById('map-hazard-note');
+                if (noteEl) noteEl.innerText = getHazardNote(maps[current]);
             };
         }
     }
